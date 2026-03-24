@@ -1,0 +1,51 @@
+# Data (never committed)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Session recordings and frames
+*.mp4
+*.mov
+*.avi
+*.mkv
+sessions/
+frames/
+
+# Keys (NEVER commit)
+*.key
+*.pub
+*_private_key*
+*_secret*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Build specs (contain implementation details, not needed in distribution)
+# docs/*.md is tracked — these are reference docs

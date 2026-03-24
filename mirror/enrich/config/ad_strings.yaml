@@ -1,0 +1,32 @@
+# Ad detection target strings.
+#
+# These lists are flat — not nested by platform. OCR searches for
+# case-insensitive substring matches regardless of platform.
+# Platform differences are handled by crop regions in ui_zones.yaml.
+#
+# To support a new language, add the translated "Sponsored" label
+# to the sponsored_labels list below.
+
+sponsored_labels:
+  - "Sponsored"
+  - "Paid partnership"
+  - "Publicidad"
+  - "Gesponsert"
+  - "Sponsorisé"
+  - "Patrocinado"
+  - "広告"
+  - "スポンサー"
+  - "Sponsorizzato"
+  - "Gesponsord"
+
+cta_strings:
+  - "Shop Now"
+  - "Learn More"
+  - "Install"
+  - "Sign Up"
+  - "Book Now"
+  - "Subscribe"
+  - "Get Offer"
+  - "Contact Us"
+  - "Download"
+  - "Apply Now"

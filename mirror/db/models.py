@@ -1,0 +1,1156 @@
+"""
+SQLite database schema and access layer.
+
+WAL mode for concurrent reads during dashboard display.
+All data local. No network. No cloud sync.
+"""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+DEFAULT_DB_PATH = Path(__file__).parent / "mirror.db"
+
+
+def get_db_path() -> Path:
+    """Return the database path, checking for environment override."""
+    import os
+    custom = os.environ.get("MIRROR_DB_PATH")
+    if custom:
+        return Path(custom)
+    return DEFAULT_DB_PATH
+
+
+def init_db(db_path: Path | None = None) -> sqlite3.Connection:
+    """Initialize database with WAL mode and create tables."""
+    db_path = db_path or get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+
+    conn.executescript(SCHEMA)
+    return conn
+
+
+@contextmanager
+def get_connection(db_path: Path | None = None):
+    """Context manager for database connections."""
+    conn = init_db(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS participants (
+    id TEXT PRIMARY KEY,
+    display_name TEXT,
+    public_key TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id TEXT NOT NULL REFERENCES participants(id),
+    source TEXT NOT NULL,  -- 'video', 'youtube', 'instagram', 'music'
+    source_file TEXT,
+    session_date TEXT NOT NULL,
+    duration_sec REAL,
+    reel_count INTEGER DEFAULT 0,
+    processed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    metadata TEXT  -- JSON blob for source-specific metadata
+);
+
+CREATE TABLE IF NOT EXISTS reels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    reel_index INTEGER NOT NULL,
+    timestamp TEXT,
+    duration_viewed_sec REAL,
+    skipped INTEGER DEFAULT 0,  -- boolean
+    rewatched INTEGER DEFAULT 0,  -- boolean
+    engagement_level TEXT,  -- 'high', 'medium', 'low', 'skip'
+    thumbnail_path TEXT,
+    embedding TEXT,  -- JSON array of floats (CLIP embedding)
+    raw_tags TEXT,  -- JSON object of auto-classified tags
+    corrected_tags TEXT,  -- JSON object of human-corrected tags
+    metadata TEXT  -- JSON blob
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'auto',  -- 'auto' or 'manual'
+    confidence REAL
+);
+
+CREATE TABLE IF NOT EXISTS imports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id TEXT NOT NULL REFERENCES participants(id),
+    platform TEXT NOT NULL,  -- 'youtube', 'instagram', 'tiktok', 'spotify', 'apple_music'
+    import_path TEXT,
+    imported_at TEXT NOT NULL DEFAULT (datetime('now')),
+    item_count INTEGER DEFAULT 0,
+    metadata TEXT  -- JSON blob
+);
+
+CREATE TABLE IF NOT EXISTS import_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id INTEGER NOT NULL REFERENCES imports(id) ON DELETE CASCADE,
+    item_type TEXT NOT NULL,  -- 'watch', 'like', 'save', 'search', 'follow', 'listen'
+    title TEXT,
+    url TEXT,
+    timestamp TEXT,
+    duration_sec REAL,
+    category TEXT,
+    tags TEXT,  -- JSON array
+    metadata TEXT  -- JSON blob
+);
+
+CREATE TABLE IF NOT EXISTS profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id TEXT NOT NULL REFERENCES participants(id),
+    generated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    sessions_analyzed INTEGER,
+    reels_analyzed INTEGER,
+    profile_data TEXT NOT NULL,  -- JSON blob (the full algorithmic profile)
+    coherence_score REAL
+);
+
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    participant_id TEXT NOT NULL REFERENCES participants(id),
+    field TEXT NOT NULL,
+    original_value TEXT,
+    corrected_value TEXT,
+    note TEXT,  -- "The algorithm thinks this is fitness. It's actually body dysmorphia bait."
+    corrected_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_participant ON sessions(participant_id);
+CREATE INDEX IF NOT EXISTS idx_reels_session ON reels(session_id);
+CREATE INDEX IF NOT EXISTS idx_tags_reel ON tags(reel_id);
+CREATE INDEX IF NOT EXISTS idx_imports_participant ON imports(participant_id);
+CREATE INDEX IF NOT EXISTS idx_import_items_import ON import_items(import_id);
+CREATE INDEX IF NOT EXISTS idx_profiles_participant ON profiles(participant_id);
+CREATE INDEX IF NOT EXISTS idx_corrections_reel ON corrections(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_transcripts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    transcript_text TEXT NOT NULL,
+    detected_language TEXT,
+    language_confidence REAL,
+    word_count INTEGER DEFAULT 0,
+    transcription_model TEXT,
+    audio_duration_sec REAL,
+    speech_duration_sec REAL,
+    audio_type TEXT,
+    transcript_embedding TEXT,  -- JSON array 384-dim
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    metadata TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reel_transcripts_reel ON reel_transcripts(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_ocr (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    combined_text TEXT NOT NULL DEFAULT '',
+    text_density REAL DEFAULT 0.0,
+    detected_languages TEXT,      -- comma-separated language codes
+    hashtags_extracted TEXT,       -- comma-separated hashtags
+    ocr_embedding TEXT,            -- JSON array 384-dim
+    frame_count INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reel_ocr_reel ON reel_ocr(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_audio (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    fingerprint TEXT,                -- JSON array of 32-bit integers (raw chromaprint)
+    fingerprint_duration_sec REAL,
+    shazam_track TEXT,               -- JSON: {title, artist, genre, shazam_id, ...}
+    cluster_id INTEGER,              -- audio reuse cluster (per-participant, recomputed)
+    best_similarity REAL,            -- highest pairwise sim within cluster
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    metadata TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reel_audio_reel ON reel_audio(reel_id);
+CREATE INDEX IF NOT EXISTS idx_reel_audio_cluster ON reel_audio(cluster_id);
+
+CREATE TABLE IF NOT EXISTS reel_engagement (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    like_count INTEGER,              -- nullable: NULL = OCR failed or likes hidden
+    engagement_tier TEXT,            -- micro/small/medium/large/viral/unknown
+    platform TEXT,                   -- instagram/tiktok/youtube_shorts
+    ocr_confidence REAL,            -- best easyocr confidence for this extraction
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reel_engagement_reel ON reel_engagement(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_ads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    is_sponsored INTEGER NOT NULL DEFAULT 0,  -- boolean: 1 = ad, 0 = organic
+    ad_type TEXT NOT NULL DEFAULT 'organic',   -- organic/sponsored/paid_partnership/possible_native_ad
+    ad_brand TEXT,                    -- extracted from "Paid partnership with [brand]"
+    ad_cta TEXT,                      -- CTA button text if detected
+    ad_category TEXT,                 -- mapped from CLIP tags: fashion/tech/etc.
+    platform TEXT,                    -- instagram/tiktok/youtube_shorts
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reel_ads_reel ON reel_ads(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_aesthetics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    dominant_colors TEXT,             -- JSON array of 5 hex strings
+    color_temperature TEXT,           -- warm/neutral/cool
+    brightness REAL,
+    saturation REAL,
+    contrast REAL,
+    color_diversity REAL,
+    aesthetic_cluster_id INTEGER,     -- HDBSCAN cluster (nullable)
+    aesthetic_valid INTEGER NOT NULL DEFAULT 1,  -- boolean: 0 = transition/loading frame
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reel_aesthetics_reel ON reel_aesthetics(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_audio_mood (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    audio_type TEXT,                  -- silence/speech_only/music_only/speech_over_music/asmr_ambient/hype_loud
+    mood_label TEXT,                  -- chill/hype/melancholic/aggressive/ambient/upbeat/neutral
+    energy REAL,                      -- normalized 0-1 (session-relative)
+    tempo_bpm REAL,                   -- estimated BPM (nullable)
+    tempo_confident INTEGER NOT NULL DEFAULT 0,  -- boolean: 1 = clip >= 10s
+    spectral_centroid REAL,           -- mean spectral centroid in Hz
+    mood_vector TEXT,                 -- JSON array of 6 floats for clustering
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reel_audio_mood_reel ON reel_audio_mood(reel_id);
+
+CREATE TABLE IF NOT EXISTS reel_annotations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    model_used TEXT NOT NULL,
+    annotation_version TEXT NOT NULL,
+    surface_description TEXT NOT NULL,
+    structural_function TEXT NOT NULL,
+    interpretive_reading TEXT NOT NULL,
+    ideological_operations TEXT NOT NULL,  -- JSON array
+    affective_register TEXT NOT NULL,
+    identity_sorting TEXT NOT NULL,        -- JSON object
+    capital_logic TEXT,
+    irony_sincerity TEXT NOT NULL,
+    platform_function TEXT NOT NULL,
+    theoretical_resonances TEXT,           -- JSON array
+    content_layer TEXT NOT NULL,
+    secondary_layers TEXT,                 -- JSON array
+    engagement_anomaly TEXT,
+    confidence REAL NOT NULL,
+    raw_response TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(reel_id, model_used, annotation_version)
+);
+CREATE INDEX IF NOT EXISTS idx_reel_annotations_reel ON reel_annotations(reel_id);
+CREATE INDEX IF NOT EXISTS idx_reel_annotations_layer ON reel_annotations(content_layer);
+
+CREATE TABLE IF NOT EXISTS annotation_corrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    annotation_id INTEGER NOT NULL REFERENCES reel_annotations(id) ON DELETE CASCADE,
+    field_corrected TEXT NOT NULL,
+    original_value TEXT NOT NULL,
+    corrected_value TEXT NOT NULL,
+    correction_note TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_annotation_corrections_annotation ON annotation_corrections(annotation_id);
+"""
+
+
+# --- Data access functions ---
+
+def add_participant(conn: sqlite3.Connection, participant_id: str, display_name: str = None,
+                    public_key: str = None) -> str:
+    conn.execute(
+        "INSERT OR IGNORE INTO participants (id, display_name, public_key) VALUES (?, ?, ?)",
+        (participant_id, display_name, public_key),
+    )
+    return participant_id
+
+
+def add_session(conn: sqlite3.Connection, participant_id: str, source: str,
+                session_date: str, duration_sec: float = None, source_file: str = None,
+                metadata: dict = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO sessions (participant_id, source, source_file, session_date, duration_sec, metadata)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (participant_id, source, source_file, session_date, duration_sec,
+         json.dumps(metadata) if metadata else None),
+    )
+    return cursor.lastrowid
+
+
+def add_reel(conn: sqlite3.Connection, session_id: int, reel_index: int,
+             duration_viewed_sec: float = None, skipped: bool = False,
+             rewatched: bool = False, engagement_level: str = None,
+             thumbnail_path: str = None, embedding: list = None,
+             raw_tags: dict = None, timestamp: str = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reels (session_id, reel_index, timestamp, duration_viewed_sec,
+           skipped, rewatched, engagement_level, thumbnail_path, embedding, raw_tags)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (session_id, reel_index, timestamp, duration_viewed_sec,
+         int(skipped), int(rewatched), engagement_level, thumbnail_path,
+         json.dumps(embedding) if embedding else None,
+         json.dumps(raw_tags) if raw_tags else None),
+    )
+    return cursor.lastrowid
+
+
+def update_session_reel_count(conn: sqlite3.Connection, session_id: int):
+    conn.execute(
+        "UPDATE sessions SET reel_count = (SELECT COUNT(*) FROM reels WHERE session_id = ?) WHERE id = ?",
+        (session_id, session_id),
+    )
+
+
+def add_import(conn: sqlite3.Connection, participant_id: str, platform: str,
+               import_path: str = None, item_count: int = 0, metadata: dict = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO imports (participant_id, platform, import_path, item_count, metadata)
+           VALUES (?, ?, ?, ?, ?)""",
+        (participant_id, platform, import_path, item_count,
+         json.dumps(metadata) if metadata else None),
+    )
+    return cursor.lastrowid
+
+
+def add_import_item(conn: sqlite3.Connection, import_id: int, item_type: str,
+                    title: str = None, url: str = None, timestamp: str = None,
+                    duration_sec: float = None, category: str = None,
+                    tags: list = None, metadata: dict = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO import_items (import_id, item_type, title, url, timestamp,
+           duration_sec, category, tags, metadata)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (import_id, item_type, title, url, timestamp, duration_sec, category,
+         json.dumps(tags) if tags else None,
+         json.dumps(metadata) if metadata else None),
+    )
+    return cursor.lastrowid
+
+
+def save_profile(conn: sqlite3.Connection, participant_id: str, profile_data: dict,
+                 sessions_analyzed: int = 0, reels_analyzed: int = 0,
+                 coherence_score: float = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO profiles (participant_id, sessions_analyzed, reels_analyzed,
+           profile_data, coherence_score)
+           VALUES (?, ?, ?, ?, ?)""",
+        (participant_id, sessions_analyzed, reels_analyzed,
+         json.dumps(profile_data), coherence_score),
+    )
+    return cursor.lastrowid
+
+
+def get_latest_profile(conn: sqlite3.Connection, participant_id: str) -> dict | None:
+    row = conn.execute(
+        """SELECT * FROM profiles WHERE participant_id = ?
+           ORDER BY generated_at DESC LIMIT 1""",
+        (participant_id,),
+    ).fetchone()
+    if row:
+        result = dict(row)
+        result["profile_data"] = json.loads(result["profile_data"])
+        return result
+    return None
+
+
+def get_all_sessions(conn: sqlite3.Connection, participant_id: str = None) -> list[dict]:
+    if participant_id:
+        rows = conn.execute(
+            "SELECT * FROM sessions WHERE participant_id = ? ORDER BY session_date DESC",
+            (participant_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM sessions ORDER BY session_date DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_session_reels(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM reels WHERE session_id = ? ORDER BY reel_index",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("raw_tags"):
+            d["raw_tags"] = json.loads(d["raw_tags"])
+        if d.get("corrected_tags"):
+            d["corrected_tags"] = json.loads(d["corrected_tags"])
+        if d.get("embedding"):
+            d["embedding"] = json.loads(d["embedding"])
+        results.append(d)
+    return results
+
+
+def get_all_reels(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    rows = conn.execute(
+        """SELECT r.* FROM reels r
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("raw_tags"):
+            d["raw_tags"] = json.loads(d["raw_tags"])
+        if d.get("corrected_tags"):
+            d["corrected_tags"] = json.loads(d["corrected_tags"])
+        if d.get("embedding"):
+            d["embedding"] = json.loads(d["embedding"])
+        results.append(d)
+    return results
+
+
+def get_participants(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT * FROM participants ORDER BY created_at").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_audit_summary(conn: sqlite3.Connection) -> dict:
+    """Return a full audit of what data exists in the database."""
+    summary = {}
+
+    participants = conn.execute("SELECT id, display_name, public_key IS NOT NULL as has_key FROM participants").fetchall()
+    summary["participants"] = [dict(p) for p in participants]
+
+    for p in summary["participants"]:
+        pid = p["id"]
+        session_count = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE participant_id = ?", (pid,)
+        ).fetchone()[0]
+        reel_count = conn.execute(
+            """SELECT COUNT(*) FROM reels r JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+        import_count = conn.execute(
+            "SELECT COUNT(*) FROM imports WHERE participant_id = ?", (pid,)
+        ).fetchone()[0]
+        profile_count = conn.execute(
+            "SELECT COUNT(*) FROM profiles WHERE participant_id = ?", (pid,)
+        ).fetchone()[0]
+
+        transcript_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_transcripts rt
+               JOIN reels r ON rt.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        ocr_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_ocr o
+               JOIN reels r ON o.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        audio_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_audio a
+               JOIN reels r ON a.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        engagement_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_engagement e
+               JOIN reels r ON e.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        ads_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_ads ad
+               JOIN reels r ON ad.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        aesthetics_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_aesthetics ae
+               JOIN reels r ON ae.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        p["sessions"] = session_count
+        p["reels"] = reel_count
+        p["imports"] = import_count
+        p["profiles"] = profile_count
+        p["transcripts"] = transcript_count
+        p["ocr"] = ocr_count
+        p["audio"] = audio_count
+        p["engagement"] = engagement_count
+        p["ads"] = ads_count
+        audio_mood_count = conn.execute(
+            """SELECT COUNT(*) FROM reel_audio_mood am
+               JOIN reels r ON am.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+
+        p["aesthetics"] = aesthetics_count
+        p["audio_mood"] = audio_mood_count
+
+    summary["total_sessions"] = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    summary["total_reels"] = conn.execute("SELECT COUNT(*) FROM reels").fetchone()[0]
+    summary["total_imports"] = conn.execute("SELECT COUNT(*) FROM imports").fetchone()[0]
+    summary["total_corrections"] = conn.execute("SELECT COUNT(*) FROM corrections").fetchone()[0]
+    summary["total_transcripts"] = conn.execute("SELECT COUNT(*) FROM reel_transcripts").fetchone()[0]
+    summary["total_ocr"] = conn.execute("SELECT COUNT(*) FROM reel_ocr").fetchone()[0]
+    summary["total_audio"] = conn.execute("SELECT COUNT(*) FROM reel_audio").fetchone()[0]
+    summary["total_engagement"] = conn.execute("SELECT COUNT(*) FROM reel_engagement").fetchone()[0]
+    summary["total_ads"] = conn.execute("SELECT COUNT(*) FROM reel_ads").fetchone()[0]
+    summary["total_aesthetics"] = conn.execute("SELECT COUNT(*) FROM reel_aesthetics").fetchone()[0]
+    summary["total_audio_mood"] = conn.execute("SELECT COUNT(*) FROM reel_audio_mood").fetchone()[0]
+
+    return summary
+
+
+def add_reel_transcript(conn: sqlite3.Connection, reel_id: int, transcript_text: str,
+                        detected_language: str = None, language_confidence: float = None,
+                        word_count: int = 0, transcription_model: str = None,
+                        audio_duration_sec: float = None, speech_duration_sec: float = None,
+                        audio_type: str = None, transcript_embedding: list = None,
+                        metadata: dict = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_transcripts (reel_id, transcript_text, detected_language,
+           language_confidence, word_count, transcription_model, audio_duration_sec,
+           speech_duration_sec, audio_type, transcript_embedding, metadata)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id, transcript_text, detected_language, language_confidence,
+         word_count, transcription_model, audio_duration_sec, speech_duration_sec,
+         audio_type,
+         json.dumps(transcript_embedding) if transcript_embedding else None,
+         json.dumps(metadata) if metadata else None),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_transcript(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest transcript for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_transcripts WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    if row:
+        result = dict(row)
+        if result.get("transcript_embedding"):
+            result["transcript_embedding"] = json.loads(result["transcript_embedding"])
+        if result.get("metadata"):
+            result["metadata"] = json.loads(result["metadata"])
+        return result
+    return None
+
+
+def get_session_transcripts(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all transcripts for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT rt.*, r.reel_index, r.session_id
+           FROM reel_transcripts rt
+           JOIN reels r ON rt.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("transcript_embedding"):
+            d["transcript_embedding"] = json.loads(d["transcript_embedding"])
+        if d.get("metadata"):
+            d["metadata"] = json.loads(d["metadata"])
+        results.append(d)
+    return results
+
+
+def get_participant_transcripts(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all transcripts for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT rt.*, r.reel_index, r.session_id, s.participant_id
+           FROM reel_transcripts rt
+           JOIN reels r ON rt.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("transcript_embedding"):
+            d["transcript_embedding"] = json.loads(d["transcript_embedding"])
+        if d.get("metadata"):
+            d["metadata"] = json.loads(d["metadata"])
+        results.append(d)
+    return results
+
+
+def add_reel_ocr(conn: sqlite3.Connection, reel_id: int, combined_text: str = "",
+                 text_density: float = 0.0, detected_languages: str = None,
+                 hashtags_extracted: str = None, ocr_embedding: list = None,
+                 frame_count: int = 0) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_ocr (reel_id, combined_text, text_density,
+           detected_languages, hashtags_extracted, ocr_embedding, frame_count)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id, combined_text, text_density, detected_languages,
+         hashtags_extracted,
+         json.dumps(ocr_embedding) if ocr_embedding else None,
+         frame_count),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_ocr(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest OCR result for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_ocr WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    if row:
+        result = dict(row)
+        if result.get("ocr_embedding"):
+            result["ocr_embedding"] = json.loads(result["ocr_embedding"])
+        return result
+    return None
+
+
+def get_session_ocr(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all OCR results for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT o.*, r.reel_index, r.session_id
+           FROM reel_ocr o
+           JOIN reels r ON o.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("ocr_embedding"):
+            d["ocr_embedding"] = json.loads(d["ocr_embedding"])
+        results.append(d)
+    return results
+
+
+def get_participant_ocr(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all OCR results for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT o.*, r.reel_index, r.session_id, r.id as reel_id, s.participant_id
+           FROM reel_ocr o
+           JOIN reels r ON o.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("ocr_embedding"):
+            d["ocr_embedding"] = json.loads(d["ocr_embedding"])
+        results.append(d)
+    return results
+
+
+def add_reel_audio(conn: sqlite3.Connection, reel_id: int, fingerprint: list = None,
+                   fingerprint_duration_sec: float = None, shazam_track: dict = None,
+                   cluster_id: int = None, best_similarity: float = None,
+                   metadata: dict = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_audio (reel_id, fingerprint, fingerprint_duration_sec,
+           shazam_track, cluster_id, best_similarity, metadata)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id,
+         json.dumps(fingerprint) if fingerprint else None,
+         fingerprint_duration_sec,
+         json.dumps(shazam_track) if shazam_track else None,
+         cluster_id, best_similarity,
+         json.dumps(metadata) if metadata else None),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_audio(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest audio fingerprint for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_audio WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    if row:
+        result = dict(row)
+        if result.get("fingerprint"):
+            result["fingerprint"] = json.loads(result["fingerprint"])
+        if result.get("shazam_track"):
+            result["shazam_track"] = json.loads(result["shazam_track"])
+        if result.get("metadata"):
+            result["metadata"] = json.loads(result["metadata"])
+        return result
+    return None
+
+
+def get_session_audio(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all audio fingerprints for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT a.*, r.reel_index, r.session_id
+           FROM reel_audio a
+           JOIN reels r ON a.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("fingerprint"):
+            d["fingerprint"] = json.loads(d["fingerprint"])
+        if d.get("shazam_track"):
+            d["shazam_track"] = json.loads(d["shazam_track"])
+        if d.get("metadata"):
+            d["metadata"] = json.loads(d["metadata"])
+        results.append(d)
+    return results
+
+
+def get_participant_audio(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all audio fingerprints for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT a.*, r.reel_index, r.session_id, r.id as reel_id, s.participant_id
+           FROM reel_audio a
+           JOIN reels r ON a.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("fingerprint"):
+            d["fingerprint"] = json.loads(d["fingerprint"])
+        if d.get("shazam_track"):
+            d["shazam_track"] = json.loads(d["shazam_track"])
+        if d.get("metadata"):
+            d["metadata"] = json.loads(d["metadata"])
+        results.append(d)
+    return results
+
+
+def update_reel_audio_cluster(conn: sqlite3.Connection, reel_audio_id: int,
+                              cluster_id: int, best_similarity: float):
+    """Update cluster assignment for a reel_audio row."""
+    conn.execute(
+        "UPDATE reel_audio SET cluster_id = ?, best_similarity = ? WHERE id = ?",
+        (cluster_id, best_similarity, reel_audio_id),
+    )
+
+
+def add_reel_engagement(conn: sqlite3.Connection, reel_id: int,
+                        like_count: int = None, engagement_tier: str = None,
+                        platform: str = None, ocr_confidence: float = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_engagement (reel_id, like_count, engagement_tier,
+           platform, ocr_confidence)
+           VALUES (?, ?, ?, ?, ?)""",
+        (reel_id, like_count, engagement_tier, platform, ocr_confidence),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_engagement(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest engagement data for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_engagement WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_session_engagement(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all engagement data for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT e.*, r.reel_index, r.session_id
+           FROM reel_engagement e
+           JOIN reels r ON e.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_participant_engagement(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all engagement data for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT e.*, r.reel_index, r.session_id, r.id as reel_id, s.participant_id
+           FROM reel_engagement e
+           JOIN reels r ON e.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_reel_ad(conn: sqlite3.Connection, reel_id: int,
+                is_sponsored: bool = False, ad_type: str = "organic",
+                ad_brand: str = None, ad_cta: str = None,
+                ad_category: str = None, platform: str = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_ads (reel_id, is_sponsored, ad_type,
+           ad_brand, ad_cta, ad_category, platform)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id, int(is_sponsored), ad_type, ad_brand, ad_cta,
+         ad_category, platform),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_ad(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest ad detection result for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_ads WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def get_session_ads(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all ad detection results for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT a.*, r.reel_index, r.session_id
+           FROM reel_ads a
+           JOIN reels r ON a.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_participant_ads(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all ad detection results for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT a.*, r.reel_index, r.session_id, r.id as reel_id, s.participant_id
+           FROM reel_ads a
+           JOIN reels r ON a.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_reel_aesthetic(conn: sqlite3.Connection, reel_id: int,
+                       dominant_colors: list = None, color_temperature: str = None,
+                       brightness: float = None, saturation: float = None,
+                       contrast: float = None, color_diversity: float = None,
+                       aesthetic_cluster_id: int = None,
+                       aesthetic_valid: bool = True) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_aesthetics (reel_id, dominant_colors, color_temperature,
+           brightness, saturation, contrast, color_diversity,
+           aesthetic_cluster_id, aesthetic_valid)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id,
+         json.dumps(dominant_colors) if dominant_colors else None,
+         color_temperature, brightness, saturation, contrast, color_diversity,
+         aesthetic_cluster_id, int(aesthetic_valid)),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_aesthetic(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest aesthetic data for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_aesthetics WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    if row:
+        result = dict(row)
+        if result.get("dominant_colors"):
+            result["dominant_colors"] = json.loads(result["dominant_colors"])
+        return result
+    return None
+
+
+def get_session_aesthetics(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all aesthetic data for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT a.*, r.reel_index, r.session_id
+           FROM reel_aesthetics a
+           JOIN reels r ON a.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("dominant_colors"):
+            d["dominant_colors"] = json.loads(d["dominant_colors"])
+        results.append(d)
+    return results
+
+
+def get_participant_aesthetics(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all aesthetic data for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT a.*, r.reel_index, r.session_id, r.id as reel_id, s.participant_id
+           FROM reel_aesthetics a
+           JOIN reels r ON a.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("dominant_colors"):
+            d["dominant_colors"] = json.loads(d["dominant_colors"])
+        results.append(d)
+    return results
+
+
+# --- Audio mood CRUD ---
+
+def add_reel_audio_mood(conn: sqlite3.Connection, reel_id: int,
+                        audio_type: str = None, mood_label: str = None,
+                        energy: float = None, tempo_bpm: float = None,
+                        tempo_confident: bool = False,
+                        spectral_centroid: float = None,
+                        mood_vector: list = None) -> int:
+    cursor = conn.execute(
+        """INSERT INTO reel_audio_mood (reel_id, audio_type, mood_label,
+           energy, tempo_bpm, tempo_confident, spectral_centroid, mood_vector)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id, audio_type, mood_label, energy, tempo_bpm,
+         int(tempo_confident), spectral_centroid,
+         json.dumps(mood_vector) if mood_vector else None),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_audio_mood(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the latest audio mood data for a reel."""
+    row = conn.execute(
+        """SELECT * FROM reel_audio_mood WHERE reel_id = ?
+           ORDER BY created_at DESC LIMIT 1""",
+        (reel_id,),
+    ).fetchone()
+    if row:
+        result = dict(row)
+        if result.get("mood_vector"):
+            result["mood_vector"] = json.loads(result["mood_vector"])
+        return result
+    return None
+
+
+def get_session_audio_moods(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all audio mood data for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT am.*, r.reel_index, r.session_id
+           FROM reel_audio_mood am
+           JOIN reels r ON am.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("mood_vector"):
+            d["mood_vector"] = json.loads(d["mood_vector"])
+        results.append(d)
+    return results
+
+
+def get_participant_audio_moods(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all audio mood data for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT am.*, r.reel_index, r.session_id, r.id as reel_id,
+                  r.timestamp, s.participant_id, s.session_date
+           FROM reel_audio_mood am
+           JOIN reels r ON am.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("mood_vector"):
+            d["mood_vector"] = json.loads(d["mood_vector"])
+        results.append(d)
+    return results
+
+
+def add_reel_annotation(conn: sqlite3.Connection, reel_id: int, model_used: str,
+                        annotation_version: str, annotation: dict,
+                        raw_response: str) -> int:
+    """Store an interpretive annotation for a reel."""
+    cursor = conn.execute(
+        """INSERT OR REPLACE INTO reel_annotations
+           (reel_id, model_used, annotation_version, surface_description,
+            structural_function, interpretive_reading, ideological_operations,
+            affective_register, identity_sorting, capital_logic, irony_sincerity,
+            platform_function, theoretical_resonances, content_layer,
+            secondary_layers, engagement_anomaly, confidence, raw_response)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id, model_used, annotation_version,
+         annotation["surface_description"],
+         annotation["structural_function"],
+         annotation["interpretive_reading"],
+         json.dumps(annotation["ideological_operations"]),
+         annotation["affective_register"],
+         json.dumps(annotation["identity_sorting"]),
+         annotation.get("capital_logic"),
+         annotation["irony_sincerity"],
+         annotation["platform_function"],
+         json.dumps(annotation.get("theoretical_resonances")) if annotation.get("theoretical_resonances") else None,
+         annotation["content_layer"],
+         json.dumps(annotation.get("secondary_layers")) if annotation.get("secondary_layers") else None,
+         annotation.get("engagement_anomaly"),
+         annotation["confidence"],
+         raw_response),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_annotation(conn: sqlite3.Connection, reel_id: int,
+                        model_used: str = None, annotation_version: str = None) -> dict | None:
+    """Get the latest annotation for a reel, optionally filtered by model/version."""
+    query = "SELECT * FROM reel_annotations WHERE reel_id = ?"
+    params = [reel_id]
+    if model_used:
+        query += " AND model_used = ?"
+        params.append(model_used)
+    if annotation_version:
+        query += " AND annotation_version = ?"
+        params.append(annotation_version)
+    query += " ORDER BY created_at DESC LIMIT 1"
+    row = conn.execute(query, params).fetchone()
+    if row:
+        result = dict(row)
+        if result.get("ideological_operations"):
+            result["ideological_operations"] = json.loads(result["ideological_operations"])
+        if result.get("identity_sorting"):
+            result["identity_sorting"] = json.loads(result["identity_sorting"])
+        if result.get("theoretical_resonances"):
+            result["theoretical_resonances"] = json.loads(result["theoretical_resonances"])
+        if result.get("secondary_layers"):
+            result["secondary_layers"] = json.loads(result["secondary_layers"])
+        return result
+    return None
+
+
+def get_session_annotations(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all annotations for a session, ordered by reel_index.
+
+    This is the interface consumed by synthesize.py for session-level diagnostics.
+    """
+    rows = conn.execute(
+        """SELECT ra.*, r.reel_index, r.session_id
+           FROM reel_annotations ra
+           JOIN reels r ON ra.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        if d.get("ideological_operations"):
+            d["ideological_operations"] = json.loads(d["ideological_operations"])
+        if d.get("identity_sorting"):
+            d["identity_sorting"] = json.loads(d["identity_sorting"])
+        if d.get("theoretical_resonances"):
+            d["theoretical_resonances"] = json.loads(d["theoretical_resonances"])
+        if d.get("secondary_layers"):
+            d["secondary_layers"] = json.loads(d["secondary_layers"])
+        results.append(d)
+    return results
+
+
+def add_annotation_correction(conn: sqlite3.Connection, annotation_id: int,
+                               field_corrected: str, original_value: str,
+                               corrected_value: str, correction_note: str = None) -> int:
+    """Store a correction to an annotation."""
+    cursor = conn.execute(
+        """INSERT INTO annotation_corrections
+           (annotation_id, field_corrected, original_value, corrected_value, correction_note)
+           VALUES (?, ?, ?, ?, ?)""",
+        (annotation_id, field_corrected, original_value, corrected_value, correction_note),
+    )
+    return cursor.lastrowid
+
+
+def get_annotation_corrections(conn: sqlite3.Connection, annotation_id: int = None) -> list[dict]:
+    """Get corrections, optionally filtered by annotation."""
+    if annotation_id:
+        rows = conn.execute(
+            "SELECT * FROM annotation_corrections WHERE annotation_id = ? ORDER BY created_at",
+            (annotation_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM annotation_corrections ORDER BY created_at"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def wipe_participant(conn: sqlite3.Connection, participant_id: str):
+    """Delete ALL data for a participant. No confirmation. Respect autonomy."""
+    conn.execute("DELETE FROM participants WHERE id = ?", (participant_id,))
+
+
+def wipe_all(conn: sqlite3.Connection):
+    """Nuclear option. Delete everything."""
+    for table in ["annotation_corrections", "reel_annotations", "reel_audio_mood", "reel_aesthetics", "reel_ads", "reel_engagement", "reel_audio", "reel_ocr", "reel_transcripts", "corrections", "tags", "reels",
+                  "sessions", "import_items", "imports", "profiles", "participants"]:
+        conn.execute(f"DELETE FROM {table}")

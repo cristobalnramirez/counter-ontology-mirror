@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "MirrorGlass",
+  "version": "0.1.0",
+  "description": "Counter-Ontology Mirror — browser scroll capture",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "tabCapture",
+    "scripting",
+    "downloads",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://www.instagram.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.instagram.com/*"],
+      "js": [
+        "content/observer.js",
+        "content/engagement.js",
+        "content/instagram.js",
+        "content/screenshot.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/mirror-16.png",
+      "48": "icons/mirror-48.png",
+      "128": "icons/mirror-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/mirror-16.png",
+    "48": "icons/mirror-48.png",
+    "128": "icons/mirror-128.png"
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": false
+  },
+  "incognito": "spanning"
+}

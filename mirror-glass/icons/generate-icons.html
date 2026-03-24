@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head><title>Generate MirrorGlass Icons</title></head>
+<body>
+<p>Open this file in a browser, right-click each canvas, and "Save image as" the corresponding PNG.</p>
+<canvas id="c16" width="16" height="16"></canvas>
+<canvas id="c48" width="48" height="48"></canvas>
+<canvas id="c128" width="128" height="128"></canvas>
+<script>
+function drawIcon(canvas) {
+  const s = canvas.width;
+  const ctx = canvas.getContext('2d');
+
+  // Background: dark circle
+  ctx.fillStyle = '#1a1a1a';
+  ctx.beginPath();
+  ctx.arc(s/2, s/2, s/2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Mirror shape: vertical oval outline
+  const ovalW = s * 0.35;
+  const ovalH = s * 0.45;
+  ctx.strokeStyle = '#e0e0e0';
+  ctx.lineWidth = Math.max(1, s * 0.06);
+  ctx.beginPath();
+  ctx.ellipse(s/2, s/2, ovalW, ovalH, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Inner reflection: small highlight arc
+  ctx.strokeStyle = '#e53935';
+  ctx.lineWidth = Math.max(1, s * 0.04);
+  ctx.beginPath();
+  ctx.arc(s * 0.42, s * 0.38, s * 0.12, Math.PI * 1.2, Math.PI * 1.8);
+  ctx.stroke();
+}
+
+drawIcon(document.getElementById('c16'));
+drawIcon(document.getElementById('c48'));
+drawIcon(document.getElementById('c128'));
+</script>
+</body>
+</html>

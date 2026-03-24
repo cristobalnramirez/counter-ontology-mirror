@@ -1,0 +1,99 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "counter-ontology-mirror"
+version = "0.1.0"
+description = "Map your algorithmic citizenship. Then destroy it."
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.10"
+authors = [
+    { name = "Cris Balli" }
+]
+
+dependencies = [
+    # CLI
+    "click>=8.1",
+    # Video processing
+    "opencv-python>=4.8",
+    # Vision model (local CLIP)
+    "open-clip-torch>=2.24",
+    "torch>=2.1",
+    "torchvision>=0.16",
+    "Pillow>=10.0",
+    # Embeddings & clustering
+    "sentence-transformers>=2.2",
+    "umap-learn>=0.5",
+    # HDBSCAN via scikit-learn (>=1.3 includes sklearn.cluster.HDBSCAN)
+    # Data & analysis
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scikit-learn>=1.3",
+    # Encryption
+    "PyNaCl>=1.5",
+    # Firebase pull (for MirrorCapture remote collection)
+    "google-cloud-storage>=2.14.0",
+    # Database
+    # (sqlite3 is stdlib)
+    # Dashboard
+    "streamlit>=1.28",
+    "plotly>=5.18",
+    # Config parsing
+    "PyYAML>=6.0",
+    # Utilities
+    "rich>=13.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.1",
+]
+api = [
+    "anthropic>=0.39",
+]
+transcribe = [
+    "faster-whisper>=1.0",
+]
+ocr = [
+    "easyocr>=1.7",
+]
+audio = [
+    "pyacoustid>=1.3",
+]
+shazam = [
+    "shazamio>=0.6",
+]
+audio-mood = [
+    "librosa>=0.10",
+]
+interpret = [
+    "jinja2>=3.1",
+    "requests>=2.31",
+]
+interpret-api = [
+    "anthropic>=0.39",
+]
+tools = [
+    "watchdog>=3.0",
+]
+all-enrichments = [
+    "faster-whisper>=1.0",
+    "easyocr>=1.7",
+    "pyacoustid>=1.3",
+    "shazamio>=0.6",
+    "librosa>=0.10",
+]
+
+[project.scripts]
+mirror = "mirror.cli:cli"
+
+[tool.setuptools.packages.find]
+include = ["mirror*", "crypto*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

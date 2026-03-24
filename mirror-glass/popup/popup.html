@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="popup.css">
+  <title>MirrorGlass</title>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>MirrorGlass</h1>
+    </header>
+
+    <!-- Mode selector -->
+    <div class="mode-selector" id="modeSelector">
+      <button class="mode-btn active" data-mode="dom">DOM</button>
+      <button class="mode-btn" data-mode="tab">Tab Capture</button>
+    </div>
+
+    <!-- Capture button -->
+    <button class="capture-btn" id="captureBtn">
+      <span class="capture-icon" id="captureIcon">&#9679;</span>
+      <span id="captureBtnText">START CAPTURE</span>
+    </button>
+
+    <!-- Status (shown while capturing) -->
+    <div class="status-panel" id="statusPanel" style="display: none;">
+      <div class="status-row">
+        <span class="status-dot recording"></span>
+        <span id="statusMode">Recording (DOM mode)</span>
+      </div>
+      <div class="status-row">
+        <span class="label">Duration:</span>
+        <span id="statusDuration">0:00</span>
+      </div>
+      <div class="status-row">
+        <span class="label">Reels captured:</span>
+        <span id="statusReels">0</span>
+      </div>
+      <div class="status-row" id="lastReelRow" style="display: none;">
+        <span class="label">Last:</span>
+        <span id="statusLastReel">—</span>
+      </div>
+    </div>
+
+    <!-- Idle status -->
+    <div class="idle-panel" id="idlePanel">
+      <span class="label">Status:</span> Idle
+    </div>
+
+    <!-- Session list -->
+    <div class="sessions" id="sessionsContainer">
+      <h2>Recent Sessions</h2>
+      <div id="sessionList" class="session-list">
+        <!-- populated by JS -->
+      </div>
+      <div id="noSessions" class="empty-state">No sessions yet</div>
+    </div>
+
+    <footer>
+      <a href="#" id="settingsLink">Settings</a>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

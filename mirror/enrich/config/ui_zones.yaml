@@ -1,0 +1,103 @@
+# UI Exclusion Zones for OCR
+#
+# Defines rectangular regions of the screen that contain platform UI elements
+# (status bar, navigation, action buttons) rather than content text.
+# These zones are masked before OCR to prevent "Reels", "Share", heart icons,
+# battery percentages, etc. from polluting extracted text.
+#
+# All coordinates are percentages of frame dimensions (resolution-independent).
+# Format: x_start, y_start, x_end, y_end (0-100 range, top-left origin)
+#
+# Default targets: iPhone 14/15 Instagram/TikTok layout.
+# Adjust for your device if OCR picks up UI text.
+
+zones:
+  # Top status bar: clock, battery, signal, carrier name
+  - name: status_bar
+    x_start: 0
+    y_start: 0
+    x_end: 100
+    y_end: 8
+    enabled: true
+
+  # Bottom navigation bar: home, search, create, reels, profile tabs
+  - name: nav_bar
+    x_start: 0
+    y_start: 92
+    x_end: 100
+    y_end: 100
+    enabled: true
+
+  # Right-side action buttons: heart, comment, share, save, audio
+  - name: action_buttons
+    x_start: 85
+    y_start: 40
+    x_end: 100
+    y_end: 75
+    enabled: true
+
+  # Top-left account info: username, "Sponsored" label, follow button
+  # NOTE: This text CAN be useful (tells you who posted).
+  # Set enabled: false if you want to capture usernames and sponsor labels.
+  - name: account_info
+    x_start: 0
+    y_start: 8
+    x_end: 60
+    y_end: 18
+    enabled: true
+
+# Engagement metric regions for OCR extraction.
+# Coordinates are percentages of frame dimensions (resolution-independent).
+# Format: x_pct: [start, end], y_pct: [start, end]
+#
+# If OCR accuracy drops after an app update, re-capture these positions
+# by taking a screenshot and measuring the like count's location as a
+# percentage of frame width/height.
+engagement:
+  instagram:
+    like_count:
+      x_pct: [80, 98]
+      y_pct: [35, 45]
+    comment_count:
+      x_pct: [80, 98]
+      y_pct: [45, 55]
+  tiktok:
+    like_count:
+      x_pct: [82, 98]
+      y_pct: [33, 43]
+    comment_count:
+      x_pct: [82, 98]
+      y_pct: [43, 53]
+  youtube_shorts:
+    like_count:
+      x_pct: [80, 98]
+      y_pct: [40, 50]
+
+# Ad detection crop regions.
+# These define where to look for "Sponsored" labels and CTA buttons.
+# IMPORTANT: ad_detect.py uses RAW frames (not masked) because the
+# account_info exclusion zone above blacks out the exact region where
+# "Sponsored" text appears. These regions are read by
+# load_ad_detection_regions() in ui_zones.py.
+ad_detection:
+  instagram:
+    account_info:
+      x_pct: [0, 70]
+      y_pct: [8, 20]
+    cta_region:
+      x_pct: [10, 90]
+      y_pct: [85, 100]
+  tiktok:
+    account_info:
+      x_pct: [0, 60]
+      y_pct: [5, 15]
+    cta_region:
+      x_pct: [10, 90]
+      y_pct: [85, 100]
+  youtube_shorts:
+    account_info:
+      x_pct: [0, 65]
+      y_pct: [8, 18]
+    cta_region:
+      x_pct: [10, 90]
+      y_pct: [85, 100]

@@ -1,0 +1,15 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /recordings/{participantId}/{fileName} {
+      allow create: if request.auth != null
+                    && request.resource.size < 500 * 1024 * 1024
+                    && request.resource.contentType == 'application/octet-stream';
+      allow update, delete: if false;
+      allow read: if request.auth.token.admin == true;
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
