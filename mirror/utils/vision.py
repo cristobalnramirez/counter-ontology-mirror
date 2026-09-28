@@ -66,6 +66,46 @@ def embed_frame(frame: np.ndarray) -> np.ndarray:
     return embed_image(image)
 
 
+def embed_text(text: str) -> np.ndarray:
+    """Generate a CLIP text embedding in the same 512-dim space as embed_image.
+
+    Uses the already-loaded ViT-B-32 tokenizer and text encoder. Text longer
+    than CLIP's 77-token context is truncated by the tokenizer. Returns an
+    L2-normalized vector.
+    """
+    return embed_texts([text])[0]
+
+
+def embed_texts(texts: list[str]) -> np.ndarray:
+    """Batch version of embed_text. Returns an (n, 512) L2-normalized array."""
+    import torch
+
+    _load_model()
+    device = get_device()
+
+    tokens = _tokenizer(list(texts)).to(device)  # truncates to 77 tokens
+    with torch.no_grad():
+        features = _model.encode_text(tokens)
+        features = features / features.norm(dim=-1, keepdim=True)
+    return features.cpu().numpy()
+
+
+def zero_shot_scores(embedding: np.ndarray, prompts: dict[str, str] = None) -> dict:
+    """Score an existing image-space embedding (e.g. a cluster centroid) against
+    descriptive prompts. Returns label -> cosine similarity, highest first.
+    """
+    prompts = prompts or CONTENT_PROMPTS
+    labels = list(prompts.keys())
+    text_features = embed_texts(list(prompts.values()))
+    v = np.asarray(embedding, dtype=np.float32)
+    norm = np.linalg.norm(v)
+    if norm > 0:
+        v = v / norm
+    sims = text_features @ v
+    order = np.argsort(-sims)
+    return {labels[i]: float(sims[i]) for i in order}
+
+
 def classify_frame(frame: np.ndarray, categories: list[str] = None) -> dict:
     """Zero-shot classify a frame against content categories.
 

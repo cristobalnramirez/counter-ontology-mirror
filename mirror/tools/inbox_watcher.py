@@ -19,6 +19,8 @@ from rich.console import Console
 console = Console()
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v"}
+BROWSER_EXTENSIONS = {".zip", ".json"}  # MirrorGlass exports
+WATCHED_EXTENSIONS = VIDEO_EXTENSIONS | BROWSER_EXTENSIONS
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 
@@ -41,13 +43,48 @@ def _wait_for_stable(path: Path, poll_interval: float = 1.0, stable_seconds: flo
     return True
 
 
+def _process_browser_export(path: Path, participant_id: str = "default") -> dict | None:
+    """Ingest a MirrorGlass ZIP/JSON via the same core function as `mirror ingest browser`.
+
+    On success the export is deleted: Mirror keeps screenshots, embeddings, and
+    text in its own store, and the export's manifest still holds plaintext handles.
+    """
+    console.print(f"\n[bold green]Mirror[/bold green] New browser export: {path.name}")
+    console.print("  [dim]Waiting for file to stabilize...[/dim]")
+    if not _wait_for_stable(path):
+        console.print(f"  [red]File disappeared: {path.name}[/red]")
+        return None
+
+    try:
+        from mirror.ingest.browser import ingest_browser_session
+        result = ingest_browser_session(path, participant_id, data_dir=DATA_DIR)
+    except Exception as e:
+        console.print(f"  [red]Browser ingest failed, keeping {path.name}: {e}[/red]")
+        return None
+
+    console.print(
+        "  [dim]Annotation skipped for browser sessions "
+        "(annotation context does not read captions yet).[/dim]"
+    )
+    try:
+        path.unlink()
+        console.print(f"  [dim]Removed export {path.name} (ingested).[/dim]")
+    except OSError as e:
+        console.print(f"  [yellow]Could not remove {path.name}: {e}[/yellow]")
+    return result
+
+
 def _process_file(
     path: Path,
     archive_dir: Path,
     annotate: bool = True,
     model: str = "ollama:llama3.1:70b",
+    participant_id: str = "default",
 ):
-    """Ingest a single video file through the full Mirror pipeline."""
+    """Route one inbox file: browser exports to browser ingest, videos to the video pipeline."""
+    if path.suffix.lower() in BROWSER_EXTENSIONS:
+        _process_browser_export(path, participant_id)
+        return
     console.print(f"\n[bold green]Mirror[/bold green] New recording: {path.name}")
 
     # Wait for file to finish writing
@@ -66,7 +103,7 @@ def _process_file(
 
         result = ingest_video(
             str(path),
-            participant_id="default",
+            participant_id=participant_id,
             save_thumbnails=True,
             generate_embeddings=True,
             scene_threshold=30.0,
@@ -135,6 +172,7 @@ def watch_inbox(
     archive: Path | None = None,
     annotate: bool = True,
     model: str = "ollama:llama3.1:70b",
+    participant_id: str = "default",
 ):
     """Watch a folder for new video files and auto-ingest them."""
     try:
@@ -161,27 +199,30 @@ def watch_inbox(
     console.print(f"  Press Ctrl+C to stop.\n")
 
     # Process any existing files in the inbox
-    existing = [f for f in inbox.iterdir() if f.suffix.lower() in VIDEO_EXTENSIONS]
+    existing = [f for f in inbox.iterdir() if f.suffix.lower() in WATCHED_EXTENSIONS]
     if existing:
         console.print(f"[dim]Found {len(existing)} existing file(s) in inbox[/dim]")
         for f in sorted(existing):
-            _process_file(f, archive_dir, annotate=annotate, model=model)
+            _process_file(f, archive_dir, annotate=annotate, model=model,
+                          participant_id=participant_id)
 
     class Handler(FileSystemEventHandler):
         def on_created(self, event):
             if event.is_directory:
                 return
             path = Path(event.src_path)
-            if path.suffix.lower() in VIDEO_EXTENSIONS:
-                _process_file(path, archive_dir, annotate=annotate, model=model)
+            if path.suffix.lower() in WATCHED_EXTENSIONS:
+                _process_file(path, archive_dir, annotate=annotate, model=model,
+                              participant_id=participant_id)
 
         def on_moved(self, event):
             # iCloud may create a temp file and rename it
             if event.is_directory:
                 return
             path = Path(event.dest_path)
-            if path.suffix.lower() in VIDEO_EXTENSIONS:
-                _process_file(path, archive_dir, annotate=annotate, model=model)
+            if path.suffix.lower() in WATCHED_EXTENSIONS:
+                _process_file(path, archive_dir, annotate=annotate, model=model,
+                              participant_id=participant_id)
 
     observer = Observer()
     observer.schedule(Handler(), str(inbox), recursive=False)

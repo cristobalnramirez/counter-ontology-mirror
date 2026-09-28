@@ -282,6 +282,45 @@ CREATE TABLE IF NOT EXISTS annotation_corrections (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_annotation_corrections_annotation ON annotation_corrections(annotation_id);
+
+-- DOM-only fields from MirrorGlass browser captures. The account handle is
+-- stored only as a salted hash (account_hash); the plaintext never touches disk.
+CREATE TABLE IF NOT EXISTS reel_dom (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    account_hash TEXT,
+    account_verified INTEGER,         -- boolean
+    caption TEXT,
+    hashtags TEXT,                    -- JSON array
+    audio_label TEXT,
+    comment_count INTEGER,
+    is_reel INTEGER,                  -- boolean
+    video_duration_sec REAL,
+    scroll_velocity_px_per_sec REAL,
+    pause_count INTEGER,
+    pause_duration_ms REAL,
+    liked INTEGER,                    -- boolean
+    saved INTEGER,                    -- boolean
+    shared INTEGER,                   -- boolean
+    commented INTEGER,                -- boolean
+    tapped_profile INTEGER,           -- boolean
+    interaction_events TEXT,          -- JSON array
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reel_dom_reel ON reel_dom(reel_id);
+
+-- CLIP text embeddings (same 512-dim space as the image embeddings), shared by
+-- the browser path (caption) and the phone path (ocr, transcript).
+CREATE TABLE IF NOT EXISTS reel_text_clip (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    text_source TEXT NOT NULL,        -- 'caption' | 'ocr' | 'transcript'
+    text TEXT NOT NULL,
+    embedding TEXT,                   -- JSON array, 512-dim CLIP text embedding
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(reel_id, text_source)
+);
+CREATE INDEX IF NOT EXISTS idx_reel_text_clip_reel ON reel_text_clip(reel_id);
 """
 
 
@@ -524,6 +563,18 @@ def get_audit_summary(conn: sqlite3.Connection) -> dict:
 
         p["aesthetics"] = aesthetics_count
         p["audio_mood"] = audio_mood_count
+        p["dom"] = conn.execute(
+            """SELECT COUNT(*) FROM reel_dom d
+               JOIN reels r ON d.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
+        p["text_clip"] = conn.execute(
+            """SELECT COUNT(*) FROM reel_text_clip t
+               JOIN reels r ON t.reel_id = r.id
+               JOIN sessions s ON r.session_id = s.id
+               WHERE s.participant_id = ?""", (pid,)
+        ).fetchone()[0]
 
     summary["total_sessions"] = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
     summary["total_reels"] = conn.execute("SELECT COUNT(*) FROM reels").fetchone()[0]
@@ -536,6 +587,8 @@ def get_audit_summary(conn: sqlite3.Connection) -> dict:
     summary["total_ads"] = conn.execute("SELECT COUNT(*) FROM reel_ads").fetchone()[0]
     summary["total_aesthetics"] = conn.execute("SELECT COUNT(*) FROM reel_aesthetics").fetchone()[0]
     summary["total_audio_mood"] = conn.execute("SELECT COUNT(*) FROM reel_audio_mood").fetchone()[0]
+    summary["total_dom"] = conn.execute("SELECT COUNT(*) FROM reel_dom").fetchone()[0]
+    summary["total_text_clip"] = conn.execute("SELECT COUNT(*) FROM reel_text_clip").fetchone()[0]
 
     return summary
 
@@ -1144,6 +1197,168 @@ def get_annotation_corrections(conn: sqlite3.Connection, annotation_id: int = No
     return [dict(r) for r in rows]
 
 
+# --- Browser DOM CRUD ---
+
+_DOM_BOOL_FIELDS = ("account_verified", "is_reel", "liked", "saved", "shared",
+                    "commented", "tapped_profile")
+
+
+def _dom_row(row) -> dict:
+    d = dict(row)
+    if d.get("hashtags"):
+        d["hashtags"] = json.loads(d["hashtags"])
+    if d.get("interaction_events"):
+        d["interaction_events"] = json.loads(d["interaction_events"])
+    for f in _DOM_BOOL_FIELDS:
+        if d.get(f) is not None:
+            d[f] = bool(d[f])
+    return d
+
+
+def add_reel_dom(conn: sqlite3.Connection, reel_id: int, account_hash: str = None,
+                 account_verified: bool = None, caption: str = None,
+                 hashtags: list = None, audio_label: str = None,
+                 comment_count: int = None, is_reel: bool = None,
+                 video_duration_sec: float = None,
+                 scroll_velocity_px_per_sec: float = None,
+                 pause_count: int = None, pause_duration_ms: float = None,
+                 liked: bool = None, saved: bool = None, shared: bool = None,
+                 commented: bool = None, tapped_profile: bool = None,
+                 interaction_events: list = None) -> int:
+    def b(v):
+        return None if v is None else int(bool(v))
+
+    cursor = conn.execute(
+        """INSERT INTO reel_dom (reel_id, account_hash, account_verified, caption,
+           hashtags, audio_label, comment_count, is_reel, video_duration_sec,
+           scroll_velocity_px_per_sec, pause_count, pause_duration_ms, liked, saved,
+           shared, commented, tapped_profile, interaction_events)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (reel_id, account_hash, b(account_verified), caption,
+         json.dumps(hashtags) if hashtags else None, audio_label, comment_count,
+         b(is_reel), video_duration_sec, scroll_velocity_px_per_sec, pause_count,
+         pause_duration_ms, b(liked), b(saved), b(shared), b(commented),
+         b(tapped_profile),
+         json.dumps(interaction_events) if interaction_events else None),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_dom(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    """Get the DOM data for a reel."""
+    row = conn.execute(
+        "SELECT * FROM reel_dom WHERE reel_id = ? ORDER BY id DESC LIMIT 1",
+        (reel_id,),
+    ).fetchone()
+    return _dom_row(row) if row else None
+
+
+def get_session_dom(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all DOM data for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT d.*, r.reel_index, r.session_id
+           FROM reel_dom d
+           JOIN reels r ON d.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    return [_dom_row(r) for r in rows]
+
+
+def get_participant_dom(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all DOM data for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT d.*, r.reel_index, r.session_id, s.participant_id
+           FROM reel_dom d
+           JOIN reels r ON d.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    return [_dom_row(r) for r in rows]
+
+
+# --- CLIP text embedding CRUD ---
+
+def _text_clip_row(row) -> dict:
+    d = dict(row)
+    if d.get("embedding"):
+        d["embedding"] = json.loads(d["embedding"])
+    return d
+
+
+def add_reel_text_clip(conn: sqlite3.Connection, reel_id: int, text_source: str,
+                       text: str, embedding: list = None) -> int:
+    """Store (or replace) the CLIP text embedding for one text source of a reel."""
+    cursor = conn.execute(
+        """INSERT OR REPLACE INTO reel_text_clip (reel_id, text_source, text, embedding)
+           VALUES (?, ?, ?, ?)""",
+        (reel_id, text_source, text,
+         json.dumps([float(x) for x in embedding]) if embedding is not None else None),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_text_clip(conn: sqlite3.Connection, reel_id: int) -> list[dict]:
+    """Get all text embeddings for a reel (one row per text_source)."""
+    rows = conn.execute(
+        "SELECT * FROM reel_text_clip WHERE reel_id = ? ORDER BY text_source",
+        (reel_id,),
+    ).fetchall()
+    return [_text_clip_row(r) for r in rows]
+
+
+def get_session_text_clips(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    """Get all text embeddings for a session (joined with reels)."""
+    rows = conn.execute(
+        """SELECT t.*, r.reel_index, r.session_id
+           FROM reel_text_clip t
+           JOIN reels r ON t.reel_id = r.id
+           WHERE r.session_id = ?
+           ORDER BY r.reel_index, t.text_source""",
+        (session_id,),
+    ).fetchall()
+    return [_text_clip_row(r) for r in rows]
+
+
+def get_participant_text_clips(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    """Get all text embeddings for a participant (joined with reels and sessions)."""
+    rows = conn.execute(
+        """SELECT t.*, r.reel_index, r.session_id, s.participant_id
+           FROM reel_text_clip t
+           JOIN reels r ON t.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ?
+           ORDER BY s.session_date, r.reel_index, t.text_source""",
+        (participant_id,),
+    ).fetchall()
+    return [_text_clip_row(r) for r in rows]
+
+
+def find_session_by_metadata(conn: sqlite3.Connection, participant_id: str, source: str,
+                             key: str, value) -> dict | None:
+    """Find a participant's session whose metadata JSON has metadata[key] == value."""
+    rows = conn.execute(
+        "SELECT * FROM sessions WHERE participant_id = ? AND source = ? AND metadata IS NOT NULL",
+        (participant_id, source),
+    ).fetchall()
+    for r in rows:
+        try:
+            meta = json.loads(r["metadata"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get(key) == value:
+            return dict(r)
+    return None
+
+
+def delete_session(conn: sqlite3.Connection, session_id: int):
+    """Delete a session. Its reels and every per-reel table cascade with it."""
+    conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+
 def wipe_participant(conn: sqlite3.Connection, participant_id: str):
     """Delete ALL data for a participant. No confirmation. Respect autonomy."""
     conn.execute("DELETE FROM participants WHERE id = ?", (participant_id,))
@@ -1151,6 +1366,8 @@ def wipe_participant(conn: sqlite3.Connection, participant_id: str):
 
 def wipe_all(conn: sqlite3.Connection):
     """Nuclear option. Delete everything."""
-    for table in ["annotation_corrections", "reel_annotations", "reel_audio_mood", "reel_aesthetics", "reel_ads", "reel_engagement", "reel_audio", "reel_ocr", "reel_transcripts", "corrections", "tags", "reels",
+    for table in ["annotation_corrections", "reel_annotations", "reel_audio_mood", "reel_aesthetics", "reel_ads", "reel_engagement", "reel_audio", "reel_ocr", "reel_transcripts",
+                  "reel_text_clip", "reel_dom",
+                  "corrections", "tags", "reels",
                   "sessions", "import_items", "imports", "profiles", "participants"]:
         conn.execute(f"DELETE FROM {table}")

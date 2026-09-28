@@ -34,6 +34,7 @@ def run_migrations(db_path: Path = None) -> bool:
                 "reel_engagement", "reel_ads", "reel_aesthetics",
                 "reel_audio_mood",
                 "reel_annotations", "annotation_corrections",
+                "reel_dom", "reel_text_clip",
             ]
 
             existing = set()
@@ -69,7 +70,7 @@ def _ensure_indexes(conn):
         "CREATE INDEX IF NOT EXISTS idx_reel_transcripts_reel ON reel_transcripts(reel_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_ocr_reel ON reel_ocr(reel_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_audio_reel ON reel_audio(reel_id)",
-        "CREATE INDEX IF NOT EXISTS idx_reel_audio_cluster ON reel_audio(audio_cluster_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reel_audio_cluster ON reel_audio(cluster_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_engagement_reel ON reel_engagement(reel_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_ads_reel ON reel_ads(reel_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_aesthetics_reel ON reel_aesthetics(reel_id)",
@@ -77,6 +78,8 @@ def _ensure_indexes(conn):
         "CREATE INDEX IF NOT EXISTS idx_reel_annotations_reel ON reel_annotations(reel_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_annotations_layer ON reel_annotations(content_layer)",
         "CREATE INDEX IF NOT EXISTS idx_annotation_corrections_annotation ON annotation_corrections(annotation_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reel_dom_reel ON reel_dom(reel_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reel_text_clip_reel ON reel_text_clip(reel_id)",
     ]
     for sql in indexes:
         conn.execute(sql)

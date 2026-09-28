@@ -27,6 +27,15 @@ from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
 
+# Windows consoles default to cp1252, which cannot encode characters Rich
+# prints (check marks, arrows, box drawing). Force UTF-8 before any output.
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
 console = Console()
 
 # Resolve data directory relative to project root
@@ -138,6 +147,27 @@ def ingest_video(video_path, participant, date, threshold, no_thumbnails, no_emb
     enrich_session(
         session_id, features=requested, platform=platform,
         data_dir=DATA_DIR, whisper_model=whisper_model,
+    )
+
+
+@ingest.command("browser")
+@click.argument("path", type=click.Path(exists=True))
+@click.option("--participant", "-p", default="default", help="Participant ID")
+@click.option("--no-embeddings", is_flag=True, help="Skip CLIP image and caption embeddings (faster)")
+@click.option("--force", is_flag=True, help="Re-ingest a session that was already ingested")
+def ingest_browser(path, participant, no_embeddings, force):
+    """Ingest a MirrorGlass export: a .zip, an unzipped folder, or a metadata-only .json.
+
+    \b
+    The ZIP can be ingested directly; there is no need to unzip it.
+        mirror ingest browser mirror_<id>.zip -p me
+    """
+    from mirror.ingest.browser import ingest_browser_session
+    ingest_browser_session(
+        Path(path), participant,
+        generate_embeddings=not no_embeddings,
+        force=force,
+        data_dir=DATA_DIR,
     )
 
 
