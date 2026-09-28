@@ -1,0 +1,230 @@
+"""Tests for the phone path: inbox watcher, text-clip, and raw-video deletion."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from mirror.db.models import (
+    get_connection, add_participant, add_session, add_reel, add_reel_ocr,
+    add_reel_transcript, get_all_sessions, get_session_text_clips,
+)
+from mirror.tools import inbox_watcher as w
+from mirror.tests.conftest import build_export
+
+
+@pytest.fixture
+def watcher(env, monkeypatch, mock_clip):
+    """Watcher wired to the temp DB/data dir, with ingest and enrichment faked."""
+    monkeypatch.setattr(w, "DATA_DIR", env["data_dir"])
+    monkeypatch.setattr(w, "_wait_for_stable", lambda path, **kw: True)
+    calls = {"ingest": [], "enrich": []}
+    state = {"enrich_results": None}
+
+    def fake_ingest_video(video_path, participant_id="default", session_date=None,
+                          data_dir=None, metadata=None, **kw):
+        calls["ingest"].append({"path": video_path, "participant": participant_id,
+                                "session_date": session_date, "metadata": metadata})
+        with get_connection(env["db_path"]) as conn:
+            add_participant(conn, participant_id)
+            sid = add_session(conn, participant_id, "video", session_date or "2026-01-01T00:00:00",
+                              source_file=str(video_path), metadata=metadata)
+            for i in range(2):
+                add_reel(conn, sid, reel_index=i, duration_viewed_sec=3.0, embedding=[0.1] * 512)
+        return {"session_id": sid, "reel_count": 2}
+
+    def fake_enrich_session(session_id, features=None, data_dir=None, **kw):
+        calls["enrich"].append(session_id)
+        # the orchestrator extracts a session WAV next to the other data
+        with get_connection(env["db_path"]) as conn:
+            src = conn.execute("SELECT source_file FROM sessions WHERE id = ?",
+                               (session_id,)).fetchone()[0]
+            (Path(data_dir) / "audio").mkdir(parents=True, exist_ok=True)
+            (Path(data_dir) / "audio" / f"{Path(src).stem}.wav").write_bytes(b"RIFF")
+            for (rid,) in conn.execute("SELECT id FROM reels WHERE session_id = ?", (session_id,)):
+                add_reel_ocr(conn, rid, combined_text=f"on screen text {rid}")
+                add_reel_transcript(conn, rid, transcript_text=f"spoken words {rid}")
+        return state["enrich_results"] or {
+            "transcribe": "success", "ocr": "success", "engagement": "success",
+            "ads": "success", "aesthetics": "success", "audio_mood": "success",
+            "audio_id": "skipped: fpcalc not found.",
+        }
+
+    import mirror.ingest.video as video_mod
+    import mirror.enrich as enrich_mod
+    monkeypatch.setattr(video_mod, "ingest_video", fake_ingest_video)
+    monkeypatch.setattr(enrich_mod, "enrich_session", fake_enrich_session)
+    inbox = env["tmp"] / "inbox"
+    inbox.mkdir()
+    return {"calls": calls, "state": state, "inbox": inbox, "archive": env["tmp"] / "archive"}
+
+
+def _video(inbox: Path, name="mirror_session_2026-09-27T20-15-03.mp4", content=b"fake video"):
+    p = inbox / name
+    p.write_bytes(content)
+    return p
+
+
+def test_session_date_from_mirror_session_filename():
+    assert w.parse_session_date("mirror_session_2026-09-27T20-15-03.mp4") == "2026-09-27T20:15:03"
+    assert w.parse_session_date("mirror_session_2026-09-27T20:15:03.mp4") == "2026-09-27T20:15:03"
+    expected = datetime(2026, 9, 27, 20, 15, 3, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+    assert w.parse_session_date("mirror_session_2026-09-27T20:15:03Z.mp4") == expected.isoformat()
+    assert w.parse_session_date("holiday.mp4") is None
+
+
+def test_session_date_from_rpreplay_filename():
+    expected = datetime.fromtimestamp(1790550000).isoformat(timespec="seconds")
+    assert w.parse_session_date("RPReplay_Final1790550000.mp4") == expected
+    assert w.parse_session_date("RPReplay_Final1790550000 2.MP4") == expected
+
+
+def test_filename_date_passed_to_ingest(env, watcher):
+    _video(watcher["inbox"], "RPReplay_Final1790550000.mp4")
+    w._process_file(watcher["inbox"] / "RPReplay_Final1790550000.mp4", watcher["archive"],
+                    participant_id="me")
+    call = watcher["calls"]["ingest"][0]
+    assert call["session_date"] == datetime.fromtimestamp(1790550000).isoformat(timespec="seconds")
+    assert len(call["metadata"]["source_sha256"]) == 64
+
+
+def test_duplicate_video_hash_skipped(env, watcher):
+    first = _video(watcher["inbox"])
+    w._process_file(first, watcher["archive"], participant_id="me")
+    again = _video(watcher["inbox"], "mirror_session_2026-09-28T09-00-00.mp4")  # same bytes
+    result = w._process_file(again, watcher["archive"], participant_id="me")
+    assert result["skipped"] is True
+    assert len(watcher["calls"]["ingest"]) == 1
+    assert not again.exists()
+    # --force re-ingests and replaces the old session
+    third = _video(watcher["inbox"], "mirror_session_2026-09-28T10-00-00.mp4")
+    w._process_file(third, watcher["archive"], participant_id="me", force=True)
+    assert len(watcher["calls"]["ingest"]) == 2
+    with get_connection(env["db_path"]) as conn:
+        assert len(get_all_sessions(conn, "me")) == 1
+    # same bytes for a different participant is not a duplicate
+    other = _video(watcher["inbox"], "mirror_session_2026-09-28T11-00-00.mp4")
+    assert w._process_file(other, watcher["archive"], participant_id="friend")["skipped"] is False
+
+
+def test_text_clip_rows_from_ocr_and_transcript(env, watcher):
+    result = w._process_file(_video(watcher["inbox"]), watcher["archive"], participant_id="me")
+    with get_connection(env["db_path"]) as conn:
+        rows = get_session_text_clips(conn, result["session_id"])
+    sources = sorted(r["text_source"] for r in rows)
+    assert sources == ["ocr", "ocr", "transcript", "transcript"]
+    assert all(len(r["embedding"]) == 512 for r in rows)
+    # standalone entry point is idempotent: nothing new to embed
+    from mirror.enrich.text_clip import embed_reel_texts
+    assert embed_reel_texts(result["session_id"], db_path=env["db_path"]) == \
+        {"ocr": 0, "transcript": 0, "caption": 0}
+
+
+def test_text_clip_skips_empty_text(env, mock_clip):
+    with get_connection(env["db_path"]) as conn:
+        add_participant(conn, "me")
+        sid = add_session(conn, "me", "video", "2026-09-27T20:00:00")
+        rid = add_reel(conn, sid, reel_index=0)
+        add_reel_ocr(conn, rid, combined_text="   ")
+        add_reel_transcript(conn, rid, transcript_text="")
+    from mirror.enrich.text_clip import embed_reel_texts
+    assert embed_reel_texts(sid, db_path=env["db_path"]) == {"ocr": 0, "transcript": 0, "caption": 0}
+
+
+def test_video_deleted_only_after_enrichment_succeeds(env, watcher):
+    video = _video(watcher["inbox"])
+    wav = env["data_dir"] / "audio" / f"{video.stem}.wav"
+    result = w._process_file(video, watcher["archive"], participant_id="me")
+    assert result["deleted"] is True
+    assert not video.exists() and not wav.exists()
+    assert not watcher["archive"].exists() or not any(watcher["archive"].iterdir())
+
+    # an enrichment error keeps the video, in the archive, with the reason
+    watcher["state"]["enrich_results"] = {"ocr": "error: easyocr crashed", "transcribe": "success"}
+    video2 = _video(watcher["inbox"], "mirror_session_2026-09-28T09-00-00.mp4", b"other bytes")
+    result2 = w._process_file(video2, watcher["archive"], participant_id="me")
+    assert result2["deleted"] is False
+    assert any("ocr failed" in r for r in result2["kept_reasons"])
+    assert (watcher["archive"] / video2.name).exists()
+
+    # a skipped text feature also keeps it: OCR could never run again without the video
+    watcher["state"]["enrich_results"] = {"ocr": "skipped: easyocr not installed", "transcribe": "success"}
+    video3 = _video(watcher["inbox"], "mirror_session_2026-09-28T10-00-00.mp4", b"third")
+    assert w._process_file(video3, watcher["archive"], participant_id="me")["deleted"] is False
+
+
+def test_video_kept_when_text_embedding_fails(env, watcher, monkeypatch):
+    import mirror.enrich.text_clip as tc
+    monkeypatch.setattr(tc, "embed_reel_texts", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no CLIP")))
+    result = w._process_file(_video(watcher["inbox"]), watcher["archive"], participant_id="me")
+    assert result["deleted"] is False
+    assert "text embedding failed" in result["kept_reasons"]
+
+
+def test_keep_video_flag_retains_source(env, watcher):
+    video = _video(watcher["inbox"])
+    result = w._process_file(video, watcher["archive"], participant_id="me", keep_video=True)
+    assert result["deleted"] is False
+    assert (watcher["archive"] / video.name).exists()
+
+
+def test_deletion_blockers_policy():
+    assert w.deletion_blockers({"ocr": "success", "transcribe": "success",
+                                "audio_id": "skipped: fpcalc not found."}) == []
+    assert w.deletion_blockers(None) == ["enrichment did not run"]
+    assert w.deletion_blockers({"aesthetics": "error: boom"}) == ["aesthetics failed (boom)"]
+
+
+def test_watcher_participant_flag(monkeypatch, tmp_path):
+    from mirror.cli import cli
+    import mirror.tools.inbox_watcher as mod
+    seen = {}
+    monkeypatch.setattr(mod, "watch_inbox", lambda inbox, **kw: seen.update(kw, inbox=inbox))
+    result = CliRunner().invoke(cli, ["watch", "-p", "me", "--inbox", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert seen["participant_id"] == "me"
+    assert seen["annotate"] is False and seen["keep_video"] is False
+    CliRunner().invoke(cli, ["watch", "--inbox", str(tmp_path), "--annotate", "--keep-video"])
+    assert seen["annotate"] is True and seen["keep_video"] is True
+
+
+def test_windows_default_inbox_path(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    with pytest.raises(FileNotFoundError) as e:
+        w.default_inbox(platform="win32", home=home)
+    assert "iCloudDrive" in str(e.value) and "iCloud Drive" in str(e.value)
+    # iCloud Drive exists (older "iCloud Drive" layout), inbox not yet: create it
+    (home / "iCloud Drive").mkdir()
+    inbox = w.default_inbox(platform="win32", home=home)
+    assert inbox == home / "iCloud Drive" / "Mirror" / "inbox" and inbox.is_dir()
+    # the newer layout wins when present
+    (home / "iCloudDrive" / "Mirror" / "inbox").mkdir(parents=True)
+    assert w.default_inbox(platform="win32", home=home) == home / "iCloudDrive" / "Mirror" / "inbox"
+    assert "Mobile Documents" in str(w.default_inbox(platform="darwin", home=home))
+
+
+def test_inbox_watcher_routes_zip_to_browser_ingest(env, watcher):
+    zip_path = build_export(watcher["inbox"], form="zip")
+    result = w._process_file(zip_path, watcher["archive"], participant_id="me")
+    assert result["reel_count"] == 3 and result["screenshots"] == 2
+    assert watcher["calls"]["ingest"] == []  # not the video pipeline
+    assert not zip_path.exists()  # the export (plaintext handles) is not retained
+    with get_connection(env["db_path"]) as conn:
+        assert [s["source"] for s in get_all_sessions(conn, "me")] == ["browser"]
+
+
+def test_text_clip_scrubs_mentions(env, mock_clip):
+    with get_connection(env["db_path"]) as conn:
+        add_participant(conn, "me")
+        sid = add_session(conn, "me", "video", "2026-09-27T20:00:00")
+        rid = add_reel(conn, sid, reel_index=0)
+        add_reel_ocr(conn, rid, combined_text="follow @some.creator for more")
+    from mirror.enrich.text_clip import embed_reel_texts
+    embed_reel_texts(sid, db_path=env["db_path"])
+    with get_connection(env["db_path"]) as conn:
+        text = get_session_text_clips(conn, sid)[0]["text"]
+    assert "some.creator" not in text and "@[account]" in text
+    # a second run with the same scrubbed text does not re-embed
+    assert embed_reel_texts(sid, db_path=env["db_path"])["ocr"] == 0
