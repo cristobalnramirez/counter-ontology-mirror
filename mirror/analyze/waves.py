@@ -133,6 +133,32 @@ def auto_label(image_centroid: np.ndarray, wave_docs: list[set[str]],
     return label
 
 
+def demote_outliers(fused: np.ndarray, labels: np.ndarray, min_cluster_size: int,
+                    mad_k: float = 5.0, mad_floor: float = 0.02) -> np.ndarray:
+    """Return labels with strays moved to noise (-1).
+
+    UMAP pulls unrelated points toward the nearest cluster before HDBSCAN sees
+    them, so stray reels end up inside waves instead of in the unclustered row.
+    In the original fused space those strays sit far from their wave's centroid.
+    A member is demoted when its cosine similarity to the centroid falls below
+    median - mad_k * MAD (scaled, floored) for that wave. The rule is relative,
+    so it adapts to CLIP's high baseline similarity. A wave left with fewer than
+    min_cluster_size reels dissolves into noise.
+    """
+    labels = labels.copy()
+    for wave_id in sorted(set(labels.tolist()) - {-1}):
+        idx = np.where(labels == wave_id)[0]
+        centroid = _normalize(fused[idx].mean(axis=0))
+        sims = fused[idx] @ centroid
+        med = float(np.median(sims))
+        mad = 1.4826 * float(np.median(np.abs(sims - med)))
+        threshold = med - mad_k * max(mad, mad_floor)
+        labels[idx[sims < threshold]] = -1
+        if (labels == wave_id).sum() < max(2, min_cluster_size):
+            labels[labels == wave_id] = -1
+    return labels
+
+
 def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
                          text_weight: float = 0.5, db_path=None) -> dict:
     """Cluster every embedded reel of a participant into visual waves and store the run.
@@ -153,7 +179,7 @@ def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
 
     n = len(reels)
     params = {"min_cluster_size": min_cluster_size, "text_weight": text_weight,
-              "cluster_dims": 10}
+              "cluster_dims": 10, "outlier_mad_k": 5.0}
     if n == 0:
         console.print(
             f"[yellow]No reels with image embeddings for '{participant_id}'. "
@@ -173,8 +199,10 @@ def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
     ])
 
     result = cluster_waves(fused, min_cluster_size=min_cluster_size, cluster_dims=10)
-    labels, coords = result["labels"], result["coords_2d"]
+    coords = result["coords_2d"]
+    labels = demote_outliers(fused, result["labels"], min_cluster_size)
     params["reducer"] = result["reducer"]
+    params["demoted_to_noise"] = int((labels == -1).sum() - (result["labels"] == -1).sum())
 
     docs = [set().union(*[tokenize(t) for t in texts.get(r["id"], [])]) for r in reels]
     dwell = np.array([max(0.0, r.get("duration_viewed_sec") or 0.0) for r in reels])
@@ -222,7 +250,7 @@ def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
         })
 
     noise_count = int((labels == -1).sum())
-    n_waves = result["n_clusters"]
+    n_waves = len(set(labels.tolist()) - {-1})
 
     with get_connection(db_path) as conn:
         run_id = add_wave_run(conn, participant_id, params, n, n_waves, noise_count)
