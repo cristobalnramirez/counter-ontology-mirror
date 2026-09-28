@@ -29,14 +29,16 @@ session time from, then removes it from Photos.
    - Filter: **Media Type** is **Video**
    - Filter: **Creation Date** is in the last **2 hours** (so it never grabs an old video)
    - Sort by **Creation Date**, **Latest First**, **Limit** 1
-2. **Format Date**: Current Date, Date Format **Custom**, `yyyy-MM-dd'T'HH-mm-ss`
+2. **Get Details of Photos**: **Creation Date** of the Photos from step 1 (when the
+   recording started, not when you run this shortcut; Mirror uses it as the session time)
+3. **Format Date**: the Creation Date, Date Format **Custom**, `yyyy-MM-dd'T'HH-mm-ss`
    (dashes, not colons: Windows cannot store colons in file names, so iCloud for Windows
    would fail to sync a name like `20:15:03`)
-3. **Set Name** of the Photos from step 1 to `mirror_session_` + Formatted Date + `.mp4`
-4. **Save File** (the renamed file): turn off **Ask Where to Save**, set the destination
+4. **Set Name** of the Photos from step 1 to `mirror_session_` + Formatted Date + `.mp4`
+5. **Save File** (the renamed file): turn off **Ask Where to Save**, set the destination
    folder to iCloud Drive → **Mirror** → **inbox**
-5. **Delete Photos**: the Photos from step 1 (iOS asks you to confirm each time)
-6. **Show Notification**: `Sent to Mirror`
+6. **Delete Photos**: the Photos from step 1 (iOS asks you to confirm each time)
+7. **Show Notification**: `Sent to Mirror`
 
 Add it to the Home Screen or the share sheet so it's one tap away.
 

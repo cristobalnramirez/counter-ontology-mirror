@@ -1399,6 +1399,31 @@ def find_session_by_metadata(conn: sqlite3.Connection, participant_id: str, sour
     return None
 
 
+def update_session_metadata(conn: sqlite3.Connection, session_id: int, updates: dict):
+    """Merge keys into a session's metadata JSON."""
+    row = conn.execute("SELECT metadata FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if row is None:
+        return
+    try:
+        meta = json.loads(row["metadata"]) if row["metadata"] else {}
+    except (TypeError, ValueError):
+        meta = {}
+    meta.update(updates)
+    conn.execute("UPDATE sessions SET metadata = ? WHERE id = ?", (json.dumps(meta), session_id))
+
+
+def get_session_text_coverage(conn: sqlite3.Connection, session_id: int) -> dict:
+    """How many of a session's reels have an OCR row and a transcript row."""
+    reels = conn.execute("SELECT COUNT(*) FROM reels WHERE session_id = ?", (session_id,)).fetchone()[0]
+    ocr = conn.execute(
+        """SELECT COUNT(DISTINCT o.reel_id) FROM reel_ocr o JOIN reels r ON o.reel_id = r.id
+           WHERE r.session_id = ?""", (session_id,)).fetchone()[0]
+    tx = conn.execute(
+        """SELECT COUNT(DISTINCT t.reel_id) FROM reel_transcripts t JOIN reels r ON t.reel_id = r.id
+           WHERE r.session_id = ?""", (session_id,)).fetchone()[0]
+    return {"reels": reels, "ocr": ocr, "transcribe": tx}
+
+
 def delete_session(conn: sqlite3.Connection, session_id: int):
     """Delete a session. Its reels and every per-reel table cascade with it."""
     conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))

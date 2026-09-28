@@ -30,7 +30,7 @@ def embed_reel_texts(session_id: int, force: bool = False, db_path: Path = None)
     so callers can tell a real failure apart from "no text to embed".
     """
     from mirror.utils import vision
-    from mirror.ingest.browser import scrub_handles
+    from mirror.utils.privacy import scrub_handles
 
     pending = []  # (reel_id, text_source, text)
     with get_connection(db_path) as conn:

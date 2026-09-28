@@ -209,3 +209,25 @@ def test_zip_slip_rejected(env, mock_clip):
     with pytest.raises(ValueError, match="Unsafe path"):
         _ingest(bad, env)
     assert not (env["tmp"].parent / "escape.txt").exists()
+
+
+def test_handle_scrub_respects_word_boundaries():
+    from mirror.utils.privacy import scrub_handles
+    assert scrub_handles("dance challenge #dance by dance", "dance") == \
+        "[account] challenge #dance by [account]"
+    assert scrub_handles("there and then", "the") == "there and then"
+    assert scrub_handles("big.gym posted", "big.gym") == "[account] posted"
+    assert scrub_handles("cc @someone.else", None) == "cc @[account]"
+
+
+def test_original_audio_alone_is_not_caption_text(env, mock_clip):
+    reels = default_reels()
+    reels[2]["audio_label"] = "other_person · Original audio"  # reel 3: no caption
+    result = _ingest(build_export(env["tmp"], form="zip", reels=reels), env)
+    with get_connection(env["db_path"]) as conn:
+        rows = {r["reel_index"]: r for r in get_session_text_clips(conn, result["session_id"])}
+        dom = {d["reel_index"]: d for d in get_session_dom(conn, result["session_id"])}
+    assert 3 not in rows
+    assert dom[3]["audio_label"] == "Original audio"
+    assert "Original audio" not in rows[1]["text"]
+    assert result["captions"] == 2

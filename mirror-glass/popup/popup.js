@@ -244,7 +244,10 @@ async function downloadSession(sessionId) {
       `ZIP export failed: ${err.message}. Downloaded metadata only ` +
         `(mirror_${sessionId}_NO_SCREENSHOTS.json). This session cannot join visual waves.`
     );
-    const manifest = buildManifest(data);
+    // Do not depend on export.js here: it may be the thing that failed to load.
+    const manifest =
+      typeof buildManifest === 'function' ? buildManifest(data) : { ...data, reels: data.reels || [] };
+    delete manifest.screenshots;
     manifest.reels.forEach((reel) => {
       reel.screenshot_file = null;
     });

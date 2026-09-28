@@ -48,12 +48,16 @@ feeds yet. `wave_runs.params` records `outlier_mad_k` and how many reels were de
 
 **Handles are scrubbed from text, not just from the account field.** (Claude, applying the
 spec's "never store the plaintext handle anywhere" and Cris's "motifs and discourses, never
-individual people.") Captions, hashtags, OCR text, and transcripts have every `@mention`
-replaced with `@[account]`, and the reel's own handle replaced wherever it appears. Audio
-labels like `someone · Original audio` become `Original audio`, because on Reels the
-original-audio label names the poster. Limitation: handles that phone OCR reads without an
-`@` are not scrubbed, and the default OCR mask covers the top left while Reels puts the
-handle at the bottom left. See `ios/PHONE_TO_WINDOWS.md`.
+individual people.") Every `@mention` becomes `@[account]` before storage in browser
+captions and hashtags, phone OCR text (`reel_ocr`), and transcripts (`reel_transcripts`);
+the scrub lives in `mirror/utils/privacy.py`. On the browser path the reel's own handle is
+also replaced wherever it appears as a whole handle (not inside other words, and not as a
+hashtag: `#dance` stays). Audio labels like `someone · Original audio` become
+`Original audio`, because on Reels the original-audio label names the poster; that
+placeholder alone is not used as caption text, since identical text on many reels would pull
+them together. Limitation: handles that phone OCR reads without an `@` are not scrubbed,
+and the default OCR mask covers the top left while Reels puts the handle at the bottom left.
+See `ios/PHONE_TO_WINDOWS.md`.
 
 **Account hashing applies going forward only.** (Claude; flagged to Cris before the build.)
 Any database from the old laptop already holds plaintext handles in annotation output
@@ -70,20 +74,34 @@ interaction flags are OR'd. The summary reports how many were merged.
 ## Phone path
 
 - **What blocks deleting a recording.** (Claude, interpreting "if enrichment partially
-  failed, keep the video.") Any enrichment error blocks deletion, and so does a skipped OCR
-  or transcription step: those produce the text waves use and cannot run again once the
-  video is gone. A skipped `audio_id` (usually a missing `fpcalc` on Windows) does not
-  block, or recordings would never be deleted. A failed text-clip step also blocks.
+  failed, keep the video"; tightened after an independent review.) Deletion is judged on
+  what the database holds, not on status strings: OCR and transcription catch errors per
+  reel and still report "success" (a model that fails to download fails every reel), so
+  each must have stored rows for at least 90% of the session's reels. Any enrichment error,
+  a skipped OCR or transcription step, or a failed text-clip step also blocks. A skipped
+  `audio_id` (usually a missing `fpcalc` on Windows) does not block, or recordings would
+  never be deleted.
+- **A recording is a duplicate only once its session completed.** After a run, the session
+  records `pipeline: complete` or `incomplete` (with reasons) in its metadata. A file whose
+  sha256 matches a *complete* session for the same participant is removed from the inbox
+  (archived with `--keep-video`). A match on an *incomplete* session (watcher stopped
+  mid-enrichment, or a failed run moved back from the archive) is reprocessed from scratch.
 - **The session WAV goes with the video.** Enrichment extracts `data/audio/<recording>.wav`
   from the recording; it is deleted together with the video.
-- **Duplicate recordings are removed.** A file whose sha256 matches an already-ingested
-  session for the same participant is deleted from the inbox (archived with `--keep-video`).
-- **Ingested MirrorGlass exports are removed from the inbox.** The export's manifest still
-  holds plaintext handles, and Mirror keeps what it needs. `mirror ingest browser` run by
-  hand never deletes the file you pass it.
+- **MirrorGlass exports.** An ingested export is removed from the inbox: its manifest still
+  holds plaintext handles, and Mirror keeps what it needs. An export is kept (moved to the
+  archive) when it was skipped as already ingested or when some screenshots failed to
+  process, so it can be re-ingested with `--force`. A ZIP or folder automatically replaces
+  an earlier metadata-only JSON ingest of the same session. JSON that is not a MirrorGlass
+  export (no `reels` list or `session_start`) is rejected and left alone. `mirror ingest
+  browser` run by hand never deletes the file you pass it.
+- **One bad file does not stop the watcher.** Errors while processing a file (for example a
+  Windows file lock) are printed and the watcher keeps running.
 - **Windows inbox.** If iCloud Drive exists but `Mirror/inbox` does not, the watcher
   creates it instead of erroring. It errors, listing both candidate locations, only when
   iCloud Drive itself is not found.
+- **Shortcut file names come from the recording's creation date**, not the time the
+  shortcut runs, so phone sessions sort correctly against browser sessions.
 - **Shortcut file names use dashes** (`mirror_session_2026-09-27T20-15-03.mp4`). Windows
   cannot store colons in file names, so an ISO 8601 name with `20:15:03` would fail to sync
   through iCloud for Windows. The parser accepts both forms.
@@ -100,6 +118,11 @@ and is what browser dedup matches on.
 
 ## Known limitations (documented, not solved)
 
+- Adding a CLIP text vector to an image vector (text weight 0.5) mixes two modalities that
+  sit apart in CLIP's space, so waves may partly split into reels with text and reels
+  without it. Check this on real feeds; `mirror waves compute --text-weight 0` clusters on
+  images alone for comparison.
+- The stray demotion rule was tuned on synthetic data only.
 - Wave IDs are not stable across runs, so `mirror waves rename` labels apply to one run.
   Post-MVP: match each new wave to the previous run's waves by centroid similarity and
   carry the human label over.
@@ -112,3 +135,5 @@ and is what browser dedup matches on.
 - `mirror/db/migrate.py` indexed `reel_audio(audio_cluster_id)`, a column that does not
   exist, so `run_migrations()` always reported failure. It now indexes `cluster_id`.
 - The CLI forces UTF-8 output on Windows so Rich does not crash on cp1252 consoles.
+- The Waves page avoids `st.image(use_container_width=...)`, which older Streamlit versions
+  allowed by `pyproject.toml` (>= 1.28) do not accept.

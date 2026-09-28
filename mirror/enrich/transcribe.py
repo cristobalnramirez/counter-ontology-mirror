@@ -262,6 +262,10 @@ def transcribe_session(session_id: int, model_size: str = "base", force: bool = 
                 progress.advance(task)
                 continue
 
+            # Handles never reach the database: motifs, not individual people
+            from mirror.utils.privacy import scrub_handles
+            result["text"] = scrub_handles(result["text"]) or ""
+
             # Generate embedding for transcript text
             transcript_embedding = None
             if result["text"]:

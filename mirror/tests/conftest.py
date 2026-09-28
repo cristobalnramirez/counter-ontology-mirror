@@ -111,6 +111,7 @@ def build_export(root: Path, form: str = "zip", shape: str = "raw",
     form:  "zip" | "dir" | "json"
     shape: "raw" (observer data) | "built" (buildManifest output with screenshot_file)
     """
+    root.mkdir(parents=True, exist_ok=True)
     reels = [dict(r) for r in (reels if reels is not None else default_reels())]
     if screenshots is None:
         screenshots = {1: (10, 200, 30), 3: (200, 40, 40)}

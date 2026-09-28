@@ -18,6 +18,7 @@ Usage:
 """
 
 import hashlib
+import json
 import re
 import shutil
 import sys
@@ -38,6 +39,10 @@ DATA_DIR = PROJECT_ROOT / "data"
 # Text-producing features: their output feeds visual waves and cannot be
 # recomputed once the video is gone, so a skip blocks deletion too.
 _TEXT_FEATURES = ("ocr", "transcribe")
+# Share of a session's reels that must have stored rows before the video can go.
+# Features catch errors per reel and still report "success", so the status string
+# alone cannot be trusted (a model that fails to load fails every reel).
+MIN_TEXT_COVERAGE = 0.9
 
 _MIRROR_SESSION_RE = re.compile(
     r"^mirror_session_(\d{4}-\d{2}-\d{2})[T_ ](\d{2})[-:.](\d{2})[-:.](\d{2})"
@@ -146,11 +151,21 @@ def _archive(path: Path, archive_dir: Path) -> Path:
     return target
 
 
-def deletion_blockers(enrich_results: dict | None) -> list[str]:
-    """Reasons the source video must be kept after enrichment."""
+def deletion_blockers(enrich_results: dict | None, coverage: dict | None = None) -> list[str]:
+    """Reasons the source video must be kept after enrichment.
+
+    coverage: {"reels": n, "ocr": rows, "transcribe": rows} from the database. A text
+    feature that reported success but stored rows for too few reels also blocks.
+    """
     if enrich_results is None:
         return ["enrichment did not run"]
     reasons = []
+    if coverage and coverage.get("reels"):
+        n = coverage["reels"]
+        for feature in _TEXT_FEATURES:
+            status = str(enrich_results.get(feature, ""))
+            if status == "success" and coverage.get(feature, 0) < MIN_TEXT_COVERAGE * n:
+                reasons.append(f"{feature} stored results for only {coverage.get(feature, 0)}/{n} reels")
     for feature, status in enrich_results.items():
         status = str(status)
         if status.startswith("error"):
@@ -173,7 +188,7 @@ def _delete_source(path: Path, data_dir: Path):
 # ---------------------------------------------------------------------------
 
 def _process_browser_export(path: Path, participant_id: str = "default",
-                            force: bool = False) -> dict | None:
+                            force: bool = False, archive_dir: Path = None) -> dict | None:
     """Ingest a MirrorGlass ZIP/JSON via the same core function as `mirror ingest browser`.
 
     On success the export is deleted: Mirror keeps screenshots, embeddings, and
@@ -192,15 +207,24 @@ def _process_browser_export(path: Path, participant_id: str = "default",
         console.print(f"  [red]Browser ingest failed, keeping {path.name}: {e}[/red]")
         return None
 
+    if result.get("skipped"):
+        # Not deleted: a skipped export may be the better copy (use --force to replace)
+        target = _archive(path, archive_dir) if archive_dir else path
+        console.print(f"  [yellow]Not re-ingested; kept the export as {target.name}. "
+                      f"Use --force to replace the earlier ingest.[/yellow]")
+        return result
+
     console.print(
         "  [dim]Annotation skipped for browser sessions "
         "(annotation context does not read captions yet).[/dim]"
     )
-    try:
-        path.unlink()
-        console.print(f"  [dim]Removed export {path.name} (ingested).[/dim]")
-    except OSError as e:
-        console.print(f"  [yellow]Could not remove {path.name}: {e}[/yellow]")
+    if result.get("screenshot_failures"):
+        target = _archive(path, archive_dir) if archive_dir else path
+        console.print(f"  [yellow]{result['screenshot_failures']} screenshots could not be "
+                      f"processed; kept the export as {target.name} to re-ingest with --force.[/yellow]")
+        return result
+    path.unlink()
+    console.print(f"  [dim]Removed export {path.name} (ingested).[/dim]")
     return result
 
 
@@ -220,18 +244,27 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
     digest = file_sha256(path)
     with get_connection() as conn:
         existing = find_session_by_metadata(conn, participant_id, "video", "source_sha256", digest)
-        if existing and force:
+        complete = False
+        if existing:
+            try:
+                complete = json.loads(existing.get("metadata") or "{}").get("pipeline") == "complete"
+            except ValueError:
+                complete = False
+        if existing and (force or not complete):
+            # --force, or a previous run that never finished (watcher stopped mid-way,
+            # enrichment failed): start this recording over rather than trusting it
             delete_session(conn, existing["id"])
-            console.print(f"  [dim]--force: deleted previous session {existing['id']}[/dim]")
-    if existing and not force:
+            why = "--force" if force else "previous run did not finish"
+            console.print(f"  [dim]{why}: reprocessing (replaces session {existing['id']})[/dim]")
+    if existing and complete and not force:
         console.print(
-            f"  [yellow]Already ingested as session {existing['id']} (same file hash); "
+            f"  [yellow]Already processed as session {existing['id']} (same file hash); "
             f"skipping. Use --force to re-ingest.[/yellow]"
         )
         if keep_video:
             _archive(path, archive_dir)
         else:
-            path.unlink()
+            path.unlink()  # byte-identical copy of a fully processed recording
             console.print(f"  [dim]Removed duplicate {path.name}.[/dim]")
         return {"skipped": True, "session_id": existing["id"]}
 
@@ -289,10 +322,18 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
         except Exception as e:
             console.print(f"  [yellow]Annotation error (continuing): {e}[/yellow]")
 
-    # 5. Discard or keep the raw video
-    reasons = deletion_blockers(enrich_results)
+    # 5. Discard or keep the raw video, judged on what the database actually holds
+    from mirror.db.models import get_session_text_coverage, update_session_metadata
+    with get_connection() as conn:
+        coverage = get_session_text_coverage(conn, session_id)
+    reasons = deletion_blockers(enrich_results, coverage)
     if not text_ok:
         reasons.append("text embedding failed")
+    with get_connection() as conn:
+        update_session_metadata(conn, session_id, {
+            "pipeline": "incomplete" if reasons else "complete",
+            "kept_reasons": reasons,
+        })
     deleted = False
     if keep_video:
         target = _archive(path, archive_dir)
@@ -318,11 +359,26 @@ def _process_file(path: Path, archive_dir: Path, annotate: bool = False,
     """Route one inbox file: browser exports to browser ingest, videos to the video pipeline."""
     suffix = path.suffix.lower()
     if suffix in BROWSER_EXTENSIONS:
-        return _process_browser_export(path, participant_id, force=force)
+        return _process_browser_export(path, participant_id, force=force,
+                                       archive_dir=archive_dir)
     if suffix in VIDEO_EXTENSIONS:
         return _process_video(path, archive_dir, participant_id=participant_id,
                               annotate=annotate, model=model, keep_video=keep_video, force=force)
     return None
+
+
+def safe_process_file(path: Path, archive_dir: Path, **kwargs):
+    """_process_file that never raises.
+
+    watchdog's observer thread dies on any uncaught exception, which would stop all
+    later processing silently (e.g. a Windows file lock when deleting a recording).
+    """
+    try:
+        return _process_file(path, archive_dir, **kwargs)
+    except Exception as e:
+        console.print(f"  [red]Error processing {path.name}: {e}. "
+                      f"The file is left in place; the watcher keeps running.[/red]")
+        return None
 
 
 def watch_inbox(
@@ -363,11 +419,14 @@ def watch_inbox(
     kwargs = dict(annotate=annotate, model=model, participant_id=participant_id,
                   keep_video=keep_video, force=force)
 
+    def safe_process(path: Path):
+        return safe_process_file(path, archive_dir, **kwargs)
+
     existing = [f for f in inbox.iterdir() if f.suffix.lower() in WATCHED_EXTENSIONS]
     if existing:
         console.print(f"[dim]Found {len(existing)} existing file(s) in inbox[/dim]")
         for f in sorted(existing):
-            _process_file(f, archive_dir, **kwargs)
+            safe_process(f)
 
     class Handler(FileSystemEventHandler):
         def on_created(self, event):
@@ -375,7 +434,7 @@ def watch_inbox(
                 return
             path = Path(event.src_path)
             if path.suffix.lower() in WATCHED_EXTENSIONS:
-                _process_file(path, archive_dir, **kwargs)
+                safe_process(path)
 
         def on_moved(self, event):
             # iCloud may create a temp file and rename it
@@ -383,7 +442,7 @@ def watch_inbox(
                 return
             path = Path(event.dest_path)
             if path.suffix.lower() in WATCHED_EXTENSIONS:
-                _process_file(path, archive_dir, **kwargs)
+                safe_process(path)
 
     observer = Observer()
     observer.schedule(Handler(), str(inbox), recursive=False)

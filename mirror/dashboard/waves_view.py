@@ -351,7 +351,7 @@ def render_waves(participant_id: str):
                 cols = st.columns(6)
                 for i, r in enumerate(thumbs):
                     with cols[i % 6]:
-                        st.image(r["thumbnail_path"], use_container_width=True,
+                        st.image(r["thumbnail_path"],  # no width arg: works on streamlit>=1.28
                                  caption=f"{source_label(r['source'])} · "
                                          f"{(r.get('duration_viewed_sec') or 0):.1f}s")
             else:

@@ -29,6 +29,7 @@ import numpy as np
 from rich.console import Console
 from rich.table import Table
 
+from mirror.utils.privacy import scrub_handles, scrub_audio_label  # noqa: F401 (re-exported)
 from mirror.db.models import (
     get_connection, add_participant, add_session, add_reel, update_session_reel_count,
     add_reel_dom, add_reel_engagement, add_reel_ad, add_reel_text_clip,
@@ -39,7 +40,7 @@ console = Console()
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 REWATCH_EVENT_TYPES = {"rewatch", "rewatched", "replay", "loop"}
-_MENTION_RE = re.compile(r"@[A-Za-z0-9_.]+")
+ORIGINAL_AUDIO = "Original audio"
 
 
 # ---------------------------------------------------------------------------
@@ -67,31 +68,6 @@ def hash_account(username: str | None, salt: str) -> str | None:
     if not normalized:
         return None
     return hashlib.sha256((salt + normalized).encode("utf-8")).hexdigest()
-
-
-def scrub_handles(text: str | None, username: str | None = None) -> str | None:
-    """Remove handles from free text so no plaintext account name is stored.
-
-    - Every @mention becomes "@[account]".
-    - The reel's own handle, wherever it appears, becomes "[account]".
-    """
-    if not text:
-        return text
-    out = _MENTION_RE.sub("@[account]", text)
-    if username:
-        handle = username.strip().lstrip("@")
-        if len(handle) >= 3:  # very short handles would shred ordinary words
-            out = re.sub(re.escape(handle), "[account]", out, flags=re.IGNORECASE)
-    return out
-
-
-def scrub_audio_label(label: str | None, username: str | None = None) -> str | None:
-    """Audio labels like "someone · Original audio" name a person. Keep only "Original audio"."""
-    if not label:
-        return label
-    if "original audio" in label.lower() or "original sound" in label.lower():
-        return "Original audio"
-    return scrub_handles(label, username)
 
 
 # ---------------------------------------------------------------------------
@@ -194,8 +170,12 @@ def parse_manifest(manifest: dict) -> dict:
     """Normalize both manifest shapes (raw observer data and buildManifest output).
 
     Returns {"session": {...}, "reels": [ {...}, ... ]} with reels in scroll order.
+    Raises ValueError for JSON that is not a MirrorGlass export.
     """
-    reels_raw = manifest.get("reels") or []
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("reels"), list) \
+            or not manifest.get("session_start"):
+        raise ValueError("Not a MirrorGlass export (needs a 'reels' list and 'session_start')")
+    reels_raw = manifest["reels"]
     reels = []
     for position, reel in enumerate(reels_raw, start=1):
         if not isinstance(reel, dict):
@@ -386,7 +366,7 @@ def ingest_browser_session(path: Path, participant_id: str,
         known_dwells = [r["dwell_sec"] for r in reels if r["dwell_sec"] is not None]
         avg_dwell = float(np.mean(known_dwells)) if known_dwells else 0.0
 
-        stats = {"screenshots": 0, "captions": 0, "sponsored": 0}
+        stats = {"screenshots": 0, "captions": 0, "sponsored": 0, "screenshot_failures": 0}
 
         with get_connection(db_path) as conn:
             add_participant(conn, participant_id)
@@ -395,16 +375,25 @@ def ingest_browser_session(path: Path, participant_id: str,
                 existing = find_session_by_metadata(
                     conn, participant_id, "browser", "session_start",
                     session_meta["session_start"])
-                if existing and not force:
+                upgrade = False
+                if existing:
+                    try:
+                        prev_kind = json.loads(existing.get("metadata") or "{}").get("export_kind")
+                    except ValueError:
+                        prev_kind = None
+                    # A ZIP or folder replaces a metadata-only JSON ingest of the same session
+                    upgrade = prev_kind == "json" and kind != "json"
+                if existing and not (force or upgrade):
                     console.print(
                         f"[yellow]Already ingested as session {existing['id']} "
                         f"(same session_start). Use --force to re-ingest.[/yellow]"
                     )
                     return {"skipped": True, "session_id": existing["id"],
                             "session_name": session_name}
-                if existing and force:
+                if existing:
                     delete_session(conn, existing["id"])
-                    console.print(f"[dim]--force: deleted previous session {existing['id']}[/dim]")
+                    why = "--force" if force else "screenshots now available"
+                    console.print(f"[dim]{why}: replaced previous session {existing['id']}[/dim]")
 
             session_id = add_session(
                 conn, participant_id, "browser", session_date,
@@ -441,6 +430,7 @@ def ingest_browser_session(path: Path, participant_id: str,
                         embedding = classification["embedding"]
                         stats["screenshots"] += 1
                     except Exception as e:  # error isolation per reel
+                        stats["screenshot_failures"] += 1
                         console.print(f"  [yellow]Reel {idx}: screenshot skipped ({e})[/yellow]")
 
                 reel_id = add_reel(
@@ -497,7 +487,10 @@ def ingest_browser_session(path: Path, participant_id: str,
                 if is_sponsored:
                     stats["sponsored"] += 1
 
-                text = " ".join(t for t in (caption, audio_label) if t and t.strip()).strip()
+                # "Original audio" says nothing about content; identical text on many
+                # reels would pull them together in the fused space.
+                audio_text = None if audio_label == ORIGINAL_AUDIO else audio_label
+                text = " ".join(t for t in (caption, audio_text) if t and t.strip()).strip()
                 if text:
                     stats["captions"] += 1
                     text_embedding = None
@@ -519,6 +512,7 @@ def ingest_browser_session(path: Path, participant_id: str,
         "session_date": session_date,
         "reel_count": len(reels),
         "screenshots": stats["screenshots"],
+        "screenshot_failures": stats["screenshot_failures"],
         "captions": stats["captions"],
         "sponsored": stats["sponsored"],
         "mean_dwell_sec": round(avg_dwell, 2),

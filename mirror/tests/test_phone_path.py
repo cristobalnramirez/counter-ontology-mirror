@@ -228,3 +228,94 @@ def test_text_clip_scrubs_mentions(env, mock_clip):
     assert "some.creator" not in text and "@[account]" in text
     # a second run with the same scrubbed text does not re-embed
     assert embed_reel_texts(sid, db_path=env["db_path"])["ocr"] == 0
+
+
+# --- regressions from the independent review -------------------------------
+
+def test_unfinished_run_is_reprocessed_not_deleted(env, watcher, monkeypatch):
+    """Watcher stopped mid-enrichment: the session row (with hash) exists but the
+    pipeline never completed. The next run must reprocess, not delete the file."""
+    import mirror.enrich as enrich_mod
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt  # laptop sleeps / Ctrl+C during Whisper
+    real = enrich_mod.enrich_session
+    monkeypatch.setattr(enrich_mod, "enrich_session", interrupted)
+    video = _video(watcher["inbox"])
+    with pytest.raises(KeyboardInterrupt):
+        w._process_file(video, watcher["archive"], participant_id="me")
+    assert video.exists()
+
+    monkeypatch.setattr(enrich_mod, "enrich_session", real)
+    result = w._process_file(video, watcher["archive"], participant_id="me")
+    assert result["skipped"] is False and result["deleted"] is True
+    assert len(watcher["calls"]["ingest"]) == 2
+    with get_connection(env["db_path"]) as conn:
+        sessions = get_all_sessions(conn, "me")
+    assert len(sessions) == 1 and '"pipeline": "complete"' in sessions[0]["metadata"]
+
+
+def test_archived_failure_moved_back_is_retried(env, watcher):
+    watcher["state"]["enrich_results"] = {"ocr": "error: boom", "transcribe": "success"}
+    video = _video(watcher["inbox"])
+    w._process_file(video, watcher["archive"], participant_id="me")
+    archived = watcher["archive"] / video.name
+    assert archived.exists()
+    watcher["state"]["enrich_results"] = None  # fixed; move it back to retry
+    retry = watcher["inbox"] / video.name
+    archived.rename(retry)
+    result = w._process_file(retry, watcher["archive"], participant_id="me")
+    assert result["skipped"] is False and result["deleted"] is True
+
+
+def test_success_status_without_stored_rows_keeps_video(env, watcher, monkeypatch):
+    """Features report "success" even when every reel failed (e.g. the Whisper model
+    could not download). Deletion is judged on rows actually stored."""
+    import mirror.enrich as enrich_mod
+
+    def success_but_nothing_stored(session_id, **kw):
+        return {"ocr": "success", "transcribe": "success"}
+    monkeypatch.setattr(enrich_mod, "enrich_session", success_but_nothing_stored)
+    video = _video(watcher["inbox"])
+    result = w._process_file(video, watcher["archive"], participant_id="me")
+    assert result["deleted"] is False
+    assert any("ocr stored results for only 0/2" in r for r in result["kept_reasons"])
+    assert (watcher["archive"] / video.name).exists()
+
+
+def test_skipped_browser_export_is_kept(env, watcher):
+    first = build_export(watcher["inbox"] / "a", form="zip")
+    w._process_file(first, watcher["archive"], participant_id="me")
+    again = build_export(watcher["inbox"] / "b", form="zip")  # same session_start
+    result = w._process_file(again, watcher["archive"], participant_id="me")
+    assert result["skipped"] is True
+    assert not again.exists() and (watcher["archive"] / again.name).exists()
+
+
+def test_json_ingest_is_upgraded_by_later_zip(env, watcher):
+    j = build_export(watcher["inbox"] / "a", form="json")
+    assert w._process_file(j, watcher["archive"], participant_id="me")["screenshots"] == 0
+    z = build_export(watcher["inbox"] / "b", form="zip")
+    result = w._process_file(z, watcher["archive"], participant_id="me")
+    assert result["skipped"] is False and result["screenshots"] == 2
+    with get_connection(env["db_path"]) as conn:
+        assert len(get_all_sessions(conn, "me")) == 1
+
+
+def test_non_mirrorglass_json_is_rejected_and_kept(env, watcher):
+    stray = watcher["inbox"] / "liked_posts.json"
+    stray.write_text('{"likes_media_likes": [1, 2, 3]}')
+    assert w._process_file(stray, watcher["archive"], participant_id="me") is None
+    assert stray.exists()
+    with get_connection(env["db_path"]) as conn:
+        assert get_all_sessions(conn, "me") == []
+
+
+def test_file_error_does_not_escape_the_watcher(env, watcher, monkeypatch):
+    video = _video(watcher["inbox"])
+
+    def locked(*a, **k):
+        raise PermissionError("[WinError 32] The process cannot access the file")
+    monkeypatch.setattr(w, "_delete_source", locked)
+    assert w.safe_process_file(video, watcher["archive"], participant_id="me") is None
+    assert video.exists()

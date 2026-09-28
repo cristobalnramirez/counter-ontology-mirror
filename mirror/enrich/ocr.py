@@ -376,6 +376,10 @@ def ocr_session(session_id: int, force: bool = False, show_zones: bool = False,
                 progress.advance(task)
                 continue
 
+            # Handles never reach the database: motifs, not individual people
+            from mirror.utils.privacy import scrub_handles
+            result["combined_text"] = scrub_handles(result["combined_text"]) or ""
+
             # Generate embedding for combined text
             ocr_embedding = None
             if result["combined_text"]:
