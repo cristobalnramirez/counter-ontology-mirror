@@ -45,6 +45,7 @@ mirror/
   cli.py               — Click CLI entry point (large file — append to relevant command group)
   ingest/
     video.py           — Scene detection + CLIP classification pipeline
+    browser.py         — MirrorGlass ZIP/folder/JSON -> DB (account handles salted-hashed)
     pull.py            — Firebase pull + MRCP v1 decrypt → data/incoming/
     instagram.py       — Instagram data export parser
     youtube.py         — YouTube Takeout parser
@@ -60,6 +61,7 @@ mirror/
     audio_mood.py      — librosa-based mood classification
     audio_utils.py     — Shared audio extraction (ensure_session_audio)
     ui_zones.py        — UI exclusion zone definitions
+    text_clip.py       — CLIP text embeddings of OCR/transcript/caption (reel_text_clip)
     color_utils.py     — Color naming utilities
     config/
       ui_zones.yaml    — Device-specific UI regions
@@ -73,20 +75,26 @@ mirror/
     classify.py        — Session classification
     coherence.py       — Coherence score (currently single-dim HHI)
     compare.py         — Cross-participant comparison
+    waves.py           — Visual waves: cross-session clusters of fused image+text CLIP vectors
   tools/
-    inbox_watcher.py   — Auto-ingest from iCloud Drive folder (BEING BUILT)
+    inbox_watcher.py   — Auto-ingest from the iCloud inbox: phone videos (ingest -> enrich ->
+                         text-clip -> delete video) and MirrorGlass exports
   db/
     models.py          — SQLite models + all CRUD functions
     migrate.py         — Idempotent migration runner (15+ tables)
   dashboard/
-    app.py             — Streamlit dashboard (5 tabs: Overview, Audio, Visual, Ads, Status)
+    app.py             — Streamlit dashboard
+    waves_view.py      — Waves page: stratigraphic session columns colored by wave
   utils/
     vision.py          — CLIP inference (lazy-loaded singleton)
     embeddings.py      — Sentence transformers (lazy-loaded singleton)
     clustering.py      — UMAP + HDBSCAN
 
 ios/
-  README.md            — Shortcuts-based auto-recording guide (no app needed)
+  README.md            — Built-in screen recording guide (recording starts from Control Center;
+                         iOS cannot start it from Shortcuts)
+  SHORTCUTS.md         — Reminder automation + "Send to Mirror" shortcut
+  PHONE_TO_WINDOWS.md  — Phone -> iCloud for Windows -> mirror watch setup
   MirrorCapture/       — Full iOS app for remote collection via Firebase
     SETUP.md           — Xcode setup walkthrough
   MirrorLite/          — Personal capture app (BEING BUILT)
@@ -125,8 +133,17 @@ mirror interpret annotate --session <id>
 mirror interpret annotate --all
 mirror interpret review --session <id>
 
-# Auto-ingest watcher (iCloud Drive)
-mirror watch --inbox ~/Library/Mobile\ Documents/com~apple~CloudDocs/Mirror/inbox/
+# Laptop scrolling: MirrorGlass export (the ZIP ingests directly)
+mirror ingest browser mirror_<id>.zip -p me
+
+# Phone scrolling: watch the iCloud inbox (Windows default: iCloudDrive/Mirror/inbox)
+mirror watch -p me                 # --keep-video to keep raw recordings, --annotate to annotate
+
+# Visual waves across every session and source
+mirror waves compute -p me
+mirror waves list -p me
+mirror waves rename RUN_ID WAVE_ID "name"
+mirror enrich text-clip --session <id>   # embed OCR/transcript text (the watcher does this)
 
 # Re-classify from existing thumbnails (when video is gone)
 mirror ingest reclassify data/frames/session_name/ -p user2
@@ -238,9 +255,15 @@ Killed features: hashtags (captions collapsed during scroll), faces (low value o
 - Tabbed dashboard (5 tabs)
 - MirrorLite iOS app — built, awaiting Xcode deploy on friend's Mac
 - `mirror/tools/inbox_watcher.py` — auto-ingest file watcher
+- Visual waves MVP (branch `visual-waves-mvp`): `mirror ingest browser`, `mirror waves`,
+  dashboard Waves page, phone path through iCloud for Windows. Decisions and departures
+  from the spec: `docs/DECISIONS.md`. Phone setup: `ios/PHONE_TO_WINDOWS.md`
 
-### Being built
-- `mirror ingest browser` — new ingest path for MirrorGlass ZIP exports
+### Privacy rules added with waves
+- Never store a plaintext account handle: `reel_dom.account_hash` is a salted sha256
+  (salt in `data/keys/account_salt`); scrub `@mentions` from any stored text
+- Mirror never reads from or writes to Zeitgeist/figuralism data
+- Raw phone video is deleted after successful processing (only then)
 
 ### Not yet built
 - Contrastive learning pipeline (Phase 2.5) — InfoNCE loss, needs multi-user data
