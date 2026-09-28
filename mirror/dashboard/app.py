@@ -144,13 +144,13 @@ def main():
 
         page = st.radio(
             "View",
-            ["Profile", "Cohort", "Compare", "Sessions", "Audit"],
+            ["Profile", "Waves", "Cohort", "Compare", "Sessions", "Audit"],
             label_visibility="collapsed",
         )
 
         # Participant selector — only for single-user views
         participant_id = None
-        if page in ("Profile", "Sessions") and participant_ids:
+        if page in ("Profile", "Waves", "Sessions") and participant_ids:
             default_idx = 0
             cli_participant = get_participant_id()
             if cli_participant in participant_ids:
@@ -166,6 +166,9 @@ def main():
     # Route
     if page == "Profile":
         render_profile(participant_id or "default")
+    elif page == "Waves":
+        from mirror.dashboard.waves_view import render_waves
+        render_waves(participant_id or "default")
     elif page == "Cohort":
         render_cohort(participant_ids)
     elif page == "Compare":
