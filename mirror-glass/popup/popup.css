@@ -231,3 +231,13 @@ footer a {
 footer a:hover {
   color: #888;
 }
+
+.export-error {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-left: 3px solid #ff5252;
+  background: #1a1111;
+  color: #ffb4ab;
+  font-size: 11px;
+  line-height: 1.4;
+}

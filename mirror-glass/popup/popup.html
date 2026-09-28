@@ -58,11 +58,17 @@
       <div id="noSessions" class="empty-state">No sessions yet</div>
     </div>
 
+    <!-- Export errors (shown when ZIP packaging fails) -->
+    <div class="export-error" id="exportError" style="display: none;"></div>
+
     <footer>
       <a href="#" id="settingsLink">Settings</a>
     </footer>
   </div>
 
+  <!-- jszip.min.js is a UMD build: it sets self.JSZip, it is not an ES module. -->
+  <script src="../lib/jszip.min.js"></script>
+  <script src="../lib/export.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

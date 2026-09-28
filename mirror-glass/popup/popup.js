@@ -232,43 +232,71 @@ async function downloadSession(sessionId) {
     return;
   }
 
-  // DOM capture: package as JSON + screenshots ZIP
-  // If JSZip is available, create a ZIP. Otherwise, download JSON.
+  // DOM capture: package as manifest.json + screenshots/ in a ZIP.
+  hideExportError();
   try {
     const zipBlob = await packageDomSession(sessionId, data);
     downloadBlob(zipBlob, `mirror_${sessionId}.zip`);
-  } catch {
-    // Fallback: just download the JSON manifest
-    const manifest = { ...data };
-    delete manifest.screenshots; // too large for JSON download
+  } catch (err) {
+    // Loud fallback: the JSON has no screenshots, so it cannot join visual waves.
+    console.error('[MirrorGlass] ZIP packaging failed:', err);
+    showExportError(
+      `ZIP export failed: ${err.message}. Downloaded metadata only ` +
+        `(mirror_${sessionId}_NO_SCREENSHOTS.json). This session cannot join visual waves.`
+    );
+    const manifest = buildManifest(data);
+    manifest.reels.forEach((reel) => {
+      reel.screenshot_file = null;
+    });
     const blob = new Blob([JSON.stringify(manifest, null, 2)], {
       type: 'application/json',
     });
-    downloadBlob(blob, `mirror_${sessionId}.json`);
+    downloadBlob(blob, `mirror_${sessionId}_NO_SCREENSHOTS.json`);
   }
 }
 
 async function packageDomSession(sessionId, data) {
-  // Try loading JSZip from lib/
-  const JSZip = (await import(chrome.runtime.getURL('lib/jszip.min.js'))).default;
+  const JSZip = self.JSZip;
+  if (typeof JSZip !== 'function') {
+    throw new Error('JSZip is not loaded (lib/jszip.min.js missing from popup.html?)');
+  }
+  if (typeof buildManifest !== 'function') {
+    throw new Error('buildManifest is not loaded (lib/export.js missing from popup.html?)');
+  }
 
   const zip = new JSZip();
   const folder = zip.folder(`mirror_${sessionId}`);
 
-  // Manifest (without screenshot data URLs — those go as files)
-  const manifest = { ...data };
-  const screenshotMap = manifest.screenshots || {};
-  delete manifest.screenshots;
-  folder.file('manifest.json', JSON.stringify(manifest, null, 2));
-
-  // Screenshots
+  const manifest = buildManifest(data);
+  const screenshotMap = data.screenshots || {};
   const ssFolder = folder.folder('screenshots');
-  for (const [index, dataUrl] of Object.entries(screenshotMap)) {
-    const blob = dataUrlToBlob(dataUrl);
-    ssFolder.file(`reel_${String(index).padStart(3, '0')}.jpg`, blob);
+
+  // Write each screenshot to exactly the path its reel's screenshot_file names.
+  // Reels without a screenshot get screenshot_file = null so ingest knows.
+  for (const reel of manifest.reels) {
+    const dataUrl = screenshotMap[reel.reel_index] ?? screenshotMap[String(reel.reel_index)];
+    if (!dataUrl) {
+      reel.screenshot_file = null;
+      continue;
+    }
+    const name = reel.screenshot_file.replace(/^screenshots\//, '');
+    ssFolder.file(name, dataUrlToBlob(dataUrl));
   }
 
+  folder.file('manifest.json', JSON.stringify(manifest, null, 2));
   return await zip.generateAsync({ type: 'blob' });
+}
+
+function showExportError(message) {
+  const el = document.getElementById('exportError');
+  if (!el) return;
+  el.textContent = message;
+  el.style.display = 'block';
+}
+
+function hideExportError() {
+  const el = document.getElementById('exportError');
+  if (el) el.style.display = 'none';
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────

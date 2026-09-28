@@ -39,12 +39,19 @@ Records the tab as video (720p/10fps WebM). Use when DOM instrumentation breaks 
 
 ### DOM capture
 ```bash
-# Unzip the exported session
-unzip mirror_session_2026-03-21T23-14-08.zip
+# Ingest the ZIP directly (no need to unzip)
+mirror ingest browser mirror_<id>.zip -p me
 
-# Ingest (when mirror ingest browser is built)
-mirror ingest browser mirror_session_2026-03-21T23-14-08/ -p me
+# Then cluster reels across sessions into visual waves
+mirror waves compute -p me
 ```
+
+The ZIP contains `mirror_<id>/manifest.json` and `mirror_<id>/screenshots/reel_001.jpg`, etc.
+Each reel in the manifest names its screenshot in `screenshot_file` (null if none was captured).
+
+If ZIP packaging ever fails, the popup shows the error and downloads
+`mirror_<id>_NO_SCREENSHOTS.json` instead. That file still ingests, but its reels cannot join
+visual waves; fix the problem and re-export.
 
 ### Tab capture
 ```bash
@@ -65,4 +72,4 @@ All selectors live in `content/instagram.js` in the `SELECTORS` object at the to
 - Screenshots use `chrome.tabs.captureVisibleTab()` — requires `activeTab` permission
 - Tab capture produces WebM (VP9+Opus). Convert to MP4 for the Mirror pipeline if needed.
 - No external network requests. Everything is local.
-- JSZip (bundled in `lib/jszip.min.js`) is the only external dependency — needed for ZIP export. Download from https://stuk.github.io/jszip/ if not present.
+- JSZip (bundled in `lib/jszip.min.js`) is the only external dependency, needed for ZIP export. It is a UMD build loaded with a plain `<script>` tag in `popup.html` (it sets `self.JSZip`); do not load it with `import()`.
