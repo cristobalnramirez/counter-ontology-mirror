@@ -321,6 +321,46 @@ CREATE TABLE IF NOT EXISTS reel_text_clip (
     UNIQUE(reel_id, text_source)
 );
 CREATE INDEX IF NOT EXISTS idx_reel_text_clip_reel ON reel_text_clip(reel_id);
+
+-- Visual waves: clusters of visually and textually similar reels across sessions.
+-- Runs are append-only; the dashboard reads the latest run for a participant.
+CREATE TABLE IF NOT EXISTS wave_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    params TEXT,                      -- JSON
+    n_reels INTEGER,
+    n_waves INTEGER,
+    noise_count INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_wave_runs_participant ON wave_runs(participant_id);
+
+CREATE TABLE IF NOT EXISTS reel_waves (
+    run_id INTEGER NOT NULL REFERENCES wave_runs(id) ON DELETE CASCADE,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    wave_id INTEGER NOT NULL,         -- -1 = unclustered (noise)
+    x REAL,                           -- 2-D UMAP, for plotting only
+    y REAL,
+    PRIMARY KEY (run_id, reel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reel_waves_run ON reel_waves(run_id);
+
+CREATE TABLE IF NOT EXISTS waves (
+    run_id INTEGER NOT NULL REFERENCES wave_runs(id) ON DELETE CASCADE,
+    wave_id INTEGER NOT NULL,         -- -1 = the unclustered row, never dropped
+    auto_label TEXT,
+    human_label TEXT,
+    reel_count INTEGER,
+    session_count INTEGER,
+    first_seen TEXT,
+    last_seen TEXT,
+    per_session_counts TEXT,          -- JSON object session_id -> count, chronological
+    dwell_share REAL,
+    reel_share REAL,
+    representative_reel_ids TEXT,     -- JSON array, up to 12 reels nearest the centroid
+    centroid TEXT,                    -- JSON array
+    PRIMARY KEY (run_id, wave_id)
+);
 """
 
 
@@ -569,6 +609,9 @@ def get_audit_summary(conn: sqlite3.Connection) -> dict:
                JOIN sessions s ON r.session_id = s.id
                WHERE s.participant_id = ?""", (pid,)
         ).fetchone()[0]
+        p["wave_runs"] = conn.execute(
+            "SELECT COUNT(*) FROM wave_runs WHERE participant_id = ?", (pid,)
+        ).fetchone()[0]
         p["text_clip"] = conn.execute(
             """SELECT COUNT(*) FROM reel_text_clip t
                JOIN reels r ON t.reel_id = r.id
@@ -589,6 +632,8 @@ def get_audit_summary(conn: sqlite3.Connection) -> dict:
     summary["total_audio_mood"] = conn.execute("SELECT COUNT(*) FROM reel_audio_mood").fetchone()[0]
     summary["total_dom"] = conn.execute("SELECT COUNT(*) FROM reel_dom").fetchone()[0]
     summary["total_text_clip"] = conn.execute("SELECT COUNT(*) FROM reel_text_clip").fetchone()[0]
+    summary["total_wave_runs"] = conn.execute("SELECT COUNT(*) FROM wave_runs").fetchone()[0]
+    summary["total_waves"] = conn.execute("SELECT COUNT(*) FROM waves").fetchone()[0]
 
     return summary
 
@@ -1359,6 +1404,119 @@ def delete_session(conn: sqlite3.Connection, session_id: int):
     conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
 
+# --- Visual waves CRUD ---
+
+def add_wave_run(conn: sqlite3.Connection, participant_id: str, params: dict,
+                 n_reels: int, n_waves: int, noise_count: int) -> int:
+    cursor = conn.execute(
+        """INSERT INTO wave_runs (participant_id, params, n_reels, n_waves, noise_count)
+           VALUES (?, ?, ?, ?, ?)""",
+        (participant_id, json.dumps(params), n_reels, n_waves, noise_count),
+    )
+    return cursor.lastrowid
+
+
+def add_reel_waves(conn: sqlite3.Connection, run_id: int, rows: list[tuple]):
+    """Bulk insert (reel_id, wave_id, x, y) assignments for a run."""
+    conn.executemany(
+        "INSERT INTO reel_waves (run_id, reel_id, wave_id, x, y) VALUES (?, ?, ?, ?, ?)",
+        [(run_id, int(r), int(w), float(x), float(y)) for r, w, x, y in rows],
+    )
+
+
+def add_wave(conn: sqlite3.Connection, run_id: int, wave_id: int, auto_label: str,
+             reel_count: int, session_count: int, first_seen: str, last_seen: str,
+             per_session_counts: dict, dwell_share: float, reel_share: float,
+             representative_reel_ids: list, centroid: list,
+             human_label: str = None):
+    conn.execute(
+        """INSERT INTO waves (run_id, wave_id, auto_label, human_label, reel_count,
+           session_count, first_seen, last_seen, per_session_counts, dwell_share,
+           reel_share, representative_reel_ids, centroid)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (run_id, wave_id, auto_label, human_label, reel_count, session_count,
+         first_seen, last_seen, json.dumps(per_session_counts), dwell_share,
+         reel_share, json.dumps([int(x) for x in representative_reel_ids]),
+         json.dumps([round(float(x), 6) for x in centroid])),
+    )
+
+
+def _wave_row(row) -> dict:
+    d = dict(row)
+    for key in ("per_session_counts", "representative_reel_ids", "centroid"):
+        if d.get(key):
+            d[key] = json.loads(d[key])
+    d["label"] = d.get("human_label") or d.get("auto_label")
+    return d
+
+
+def get_wave_run(conn: sqlite3.Connection, run_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM wave_runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["params"] = json.loads(d["params"]) if d.get("params") else {}
+    return d
+
+
+def get_latest_wave_run(conn: sqlite3.Connection, participant_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT id FROM wave_runs WHERE participant_id = ? ORDER BY id DESC LIMIT 1",
+        (participant_id,),
+    ).fetchone()
+    return get_wave_run(conn, row["id"]) if row else None
+
+
+def get_participant_wave_runs(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM wave_runs WHERE participant_id = ? ORDER BY id DESC",
+        (participant_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["params"] = json.loads(d["params"]) if d.get("params") else {}
+        out.append(d)
+    return out
+
+
+def get_run_waves(conn: sqlite3.Connection, run_id: int) -> list[dict]:
+    """All waves in a run (unclustered row included), largest first."""
+    rows = conn.execute(
+        "SELECT * FROM waves WHERE run_id = ? ORDER BY reel_count DESC, wave_id",
+        (run_id,),
+    ).fetchall()
+    return [_wave_row(r) for r in rows]
+
+
+def get_run_reel_waves(conn: sqlite3.Connection, run_id: int) -> list[dict]:
+    """Every reel in a run with its wave, scroll position, dwell, and session."""
+    rows = conn.execute(
+        """SELECT rw.reel_id, rw.wave_id, rw.x, rw.y,
+                  r.reel_index, r.duration_viewed_sec, r.thumbnail_path, r.session_id,
+                  s.session_date, s.source,
+                  (SELECT text FROM reel_text_clip t WHERE t.reel_id = r.id
+                   ORDER BY CASE t.text_source WHEN 'caption' THEN 0
+                            WHEN 'ocr' THEN 1 ELSE 2 END LIMIT 1) AS text
+           FROM reel_waves rw
+           JOIN reels r ON rw.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE rw.run_id = ?
+           ORDER BY s.session_date, r.reel_index""",
+        (run_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_wave_human_label(conn: sqlite3.Connection, run_id: int, wave_id: int,
+                         label: str | None) -> bool:
+    cursor = conn.execute(
+        "UPDATE waves SET human_label = ? WHERE run_id = ? AND wave_id = ?",
+        (label, run_id, wave_id),
+    )
+    return cursor.rowcount > 0
+
+
 def wipe_participant(conn: sqlite3.Connection, participant_id: str):
     """Delete ALL data for a participant. No confirmation. Respect autonomy."""
     conn.execute("DELETE FROM participants WHERE id = ?", (participant_id,))
@@ -1367,6 +1525,7 @@ def wipe_participant(conn: sqlite3.Connection, participant_id: str):
 def wipe_all(conn: sqlite3.Connection):
     """Nuclear option. Delete everything."""
     for table in ["annotation_corrections", "reel_annotations", "reel_audio_mood", "reel_aesthetics", "reel_ads", "reel_engagement", "reel_audio", "reel_ocr", "reel_transcripts",
+                  "reel_waves", "waves", "wave_runs",
                   "reel_text_clip", "reel_dom",
                   "corrections", "tags", "reels",
                   "sessions", "import_items", "imports", "profiles", "participants"]:

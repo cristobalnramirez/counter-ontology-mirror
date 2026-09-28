@@ -1620,6 +1620,88 @@ def export_profile(participant, fmt, output):
         console.print(data)
 
 
+# --- WAVES commands ---
+
+@cli.group()
+def waves():
+    """Visual waves: recurring clusters of similar reels across sessions."""
+    pass
+
+
+@waves.command("compute")
+@click.option("--participant", "-p", default="default", help="Participant ID")
+@click.option("--min-cluster-size", default=5, show_default=True,
+              help="Smallest group of reels that counts as a wave")
+@click.option("--text-weight", default=0.5, show_default=True,
+              help="Weight of caption/OCR/transcript text relative to the image (0 = image only)")
+def waves_compute(participant, min_cluster_size, text_weight):
+    """Cluster every embedded reel into visual waves and store a new run."""
+    from mirror.analyze.waves import compute_visual_waves
+    compute_visual_waves(participant, min_cluster_size=min_cluster_size,
+                         text_weight=text_weight)
+
+
+@waves.command("list")
+@click.option("--participant", "-p", default="default", help="Participant ID")
+@click.option("--run", "run_id", type=int, default=None, help="Run ID (default: latest)")
+def waves_list(participant, run_id):
+    """List waves in a run, largest first, including the unclustered row."""
+    from mirror.db.models import get_connection, get_latest_wave_run, get_wave_run, get_run_waves
+
+    with get_connection() as conn:
+        run = get_wave_run(conn, run_id) if run_id else get_latest_wave_run(conn, participant)
+        if not run:
+            console.print(f"[yellow]No wave runs yet. Run: mirror waves compute -p {participant}[/yellow]")
+            return
+        rows = get_run_waves(conn, run["id"])
+
+    console.print(
+        f"[dim]One algorithm's slice for one person. Not a sample of culture.[/dim]\n"
+        f"Run {run['id']} ({run['created_at']}): {run['n_reels']} reels, "
+        f"{run['n_waves']} waves, {run['noise_count']} unclustered"
+    )
+    table = Table(show_header=True)
+    table.add_column("Wave", justify="right", style="cyan")
+    table.add_column("Label")
+    table.add_column("Reels", justify="right")
+    table.add_column("Sessions", justify="right")
+    table.add_column("First seen")
+    table.add_column("Last seen")
+    table.add_column("Dwell share", justify="right")
+    table.add_column("Reel share", justify="right")
+    for w in rows:
+        linger = w["dwell_share"] > w["reel_share"] * 1.5 and w["wave_id"] != -1
+        table.add_row(
+            "--" if w["wave_id"] == -1 else str(w["wave_id"]),
+            (w["label"] or "") + ("  [dim](renamed)[/dim]" if w.get("human_label") else ""),
+            str(w["reel_count"]),
+            str(w["session_count"]),
+            (w["first_seen"] or "")[:16],
+            (w["last_seen"] or "")[:16],
+            f"[bold]{w['dwell_share']:.0%}[/bold]" if linger else f"{w['dwell_share']:.0%}",
+            f"{w['reel_share']:.0%}",
+        )
+    console.print(table)
+    console.print("[dim]Bold dwell share: the thumb lingers here (dwell share > 1.5x reel share).[/dim]")
+
+
+@waves.command("rename")
+@click.argument("run_id", type=int)
+@click.argument("wave_id", type=int)
+@click.argument("name")
+def waves_rename(run_id, wave_id, name):
+    """Give a wave a human label (replaces the auto label in every view)."""
+    from mirror.db.models import get_connection, set_wave_human_label
+
+    with get_connection() as conn:
+        ok = set_wave_human_label(conn, run_id, wave_id, name.strip() or None)
+    if ok:
+        console.print(f"Run {run_id}, wave {wave_id} -> [bold]{name}[/bold]")
+    else:
+        console.print(f"[red]No wave {wave_id} in run {run_id}.[/red]")
+        sys.exit(1)
+
+
 # --- WATCH commands ---
 
 @cli.command("watch")
