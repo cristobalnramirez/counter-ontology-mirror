@@ -86,8 +86,16 @@ interaction flags are OR'd. The summary reports how many were merged.
   sha256 matches a *complete* session for the same participant is removed from the inbox
   (archived with `--keep-video`). A match on an *incomplete* session (watcher stopped
   mid-enrichment, or a failed run moved back from the archive) is reprocessed from scratch.
-- **The session WAV goes with the video.** Enrichment extracts `data/audio/<recording>.wav`
-  from the recording; it is deleted together with the video.
+- **One watcher per data folder.** `mirror watch` takes an OS file lock on
+  `data/watch.lock` and refuses to start if another watcher holds it; two watchers would
+  each treat the other's in-progress session as unfinished and reprocess it. The OS
+  releases the lock if the process dies, so a crash never leaves it stuck. A session with
+  no reels in the database also blocks deletion.
+- **The session WAV goes with the video, first.** Enrichment extracts
+  `data/audio/<recording>.wav` from the recording. It is deleted before the video, so a
+  locked video (Windows) never leaves the audio behind; the duplicate pass removes the
+  video later. Reprocessing an unfinished session deletes its WAV (an interrupted ffmpeg
+  run can leave it truncated) along with the old session's thumbnails and session JSON.
 - **MirrorGlass exports.** An ingested export is removed from the inbox: its manifest still
   holds plaintext handles, and Mirror keeps what it needs. An export is kept (moved to the
   archive) when it was skipped as already ingested or when some screenshots failed to

@@ -159,6 +159,8 @@ def deletion_blockers(enrich_results: dict | None, coverage: dict | None = None)
     """
     if enrich_results is None:
         return ["enrichment did not run"]
+    if coverage is not None and not coverage.get("reels"):
+        return ["the session has no reels in the database"]
     reasons = []
     if coverage and coverage.get("reels"):
         n = coverage["reels"]
@@ -175,12 +177,66 @@ def deletion_blockers(enrich_results: dict | None, coverage: dict | None = None)
     return reasons
 
 
+def _session_wav(path: Path, data_dir: Path) -> Path:
+    return Path(data_dir) / "audio" / f"{path.stem}.wav"
+
+
 def _delete_source(path: Path, data_dir: Path):
-    """Delete the recording and the session WAV extracted from it."""
-    path.unlink()
-    wav = Path(data_dir) / "audio" / f"{path.stem}.wav"
+    """Delete the session WAV extracted from a recording, then the recording.
+
+    WAV first: if the video is locked (Windows) the audio is still gone, and a later
+    duplicate pass removes the video.
+    """
+    wav = _session_wav(path, data_dir)
     if wav.exists():
         wav.unlink()
+    path.unlink()
+
+
+def _discard_session(conn, session_id: int, data_dir: Path):
+    """Delete a session row and the files an interrupted run left behind for it:
+    its thumbnail folder and its session JSON (both only inside data_dir)."""
+    from mirror.db.models import delete_session
+
+    data_dir = Path(data_dir).resolve()
+    dirs = set()
+    for (thumb,) in conn.execute(
+            "SELECT thumbnail_path FROM reels WHERE session_id = ? AND thumbnail_path IS NOT NULL",
+            (session_id,)):
+        folder = Path(thumb).resolve().parent
+        if data_dir in folder.parents:
+            dirs.add(folder)
+    delete_session(conn, session_id)
+    for folder in dirs:
+        shutil.rmtree(folder, ignore_errors=True)
+        session_json = data_dir / "sessions" / f"{folder.name}.json"
+        if session_json.exists():
+            session_json.unlink()
+
+
+def acquire_watch_lock(data_dir: Path):
+    """Allow one watcher per data folder. Two watchers on the same inbox would each
+    treat the other's in-progress session as unfinished.
+
+    Uses an OS lock, which the OS releases if the process dies, so a crash never
+    leaves a stale lock. Returns the open handle (keep it for the process lifetime),
+    or None if another watcher holds the lock.
+    """
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(data_dir / "watch.lock", "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +288,7 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
                    annotate: bool = False, model: str = "ollama:llama3.1:70b",
                    keep_video: bool = False, force: bool = False) -> dict | None:
     """ingest -> enrich -> text-clip -> (annotate) -> delete or archive the video."""
-    from mirror.db.models import get_connection, find_session_by_metadata, delete_session
+    from mirror.db.models import get_connection, find_session_by_metadata
 
     console.print(f"\n[bold green]Mirror[/bold green] New recording: {path.name}")
     console.print("  [dim]Waiting for file to stabilize...[/dim]")
@@ -252,8 +308,12 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
                 complete = False
         if existing and (force or not complete):
             # --force, or a previous run that never finished (watcher stopped mid-way,
-            # enrichment failed): start this recording over rather than trusting it
-            delete_session(conn, existing["id"])
+            # enrichment failed): start this recording over rather than trusting it.
+            # A WAV from an interrupted ffmpeg run may be truncated, so it goes too.
+            _discard_session(conn, existing["id"], DATA_DIR)
+            wav = _session_wav(path, DATA_DIR)
+            if wav.exists():
+                wav.unlink()
             why = "--force" if force else "previous run did not finish"
             console.print(f"  [dim]{why}: reprocessing (replaces session {existing['id']})[/dim]")
     if existing and complete and not force:
@@ -264,7 +324,7 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
         if keep_video:
             _archive(path, archive_dir)
         else:
-            path.unlink()  # byte-identical copy of a fully processed recording
+            _delete_source(path, DATA_DIR)  # byte-identical copy of a processed recording
             console.print(f"  [dim]Removed duplicate {path.name}.[/dim]")
         return {"skipped": True, "session_id": existing["id"]}
 
@@ -400,6 +460,12 @@ def watch_inbox(
             "  pip install 'counter-ontology-mirror[tools]'\n"
             "  or: pip install watchdog"
         )
+        sys.exit(1)
+
+    lock = acquire_watch_lock(DATA_DIR)
+    if lock is None:
+        console.print(f"[red]Another `mirror watch` is already running for {DATA_DIR}. "
+                      f"Stop it first: two watchers would process the same files.[/red]")
         sys.exit(1)
 
     inbox = inbox.resolve()

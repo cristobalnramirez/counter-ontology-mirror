@@ -319,3 +319,82 @@ def test_file_error_does_not_escape_the_watcher(env, watcher, monkeypatch):
     monkeypatch.setattr(w, "_delete_source", locked)
     assert w.safe_process_file(video, watcher["archive"], participant_id="me") is None
     assert video.exists()
+
+
+def test_zero_reel_session_blocks_deletion():
+    reasons = w.deletion_blockers({"ocr": "success", "transcribe": "success"},
+                                  {"reels": 0, "ocr": 0, "transcribe": 0})
+    assert reasons == ["the session has no reels in the database"]
+
+
+def test_only_one_watcher_per_data_dir(tmp_path):
+    first = w.acquire_watch_lock(tmp_path)
+    assert first is not None
+    assert w.acquire_watch_lock(tmp_path) is None  # a second watcher is refused
+    first.close()  # the OS releases the lock when the holder goes away
+    again = w.acquire_watch_lock(tmp_path)
+    assert again is not None
+    again.close()
+
+
+def test_locked_video_leaves_no_wav_and_is_cleaned_up_later(env, watcher, monkeypatch):
+    video = _video(watcher["inbox"])
+    wav = env["data_dir"] / "audio" / f"{video.stem}.wav"
+    real_unlink = Path.unlink
+
+    def locked_video(self, *a, **k):
+        if self == video:
+            raise PermissionError("[WinError 32] file in use")
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", locked_video)
+    assert w.safe_process_file(video, watcher["archive"], participant_id="me") is None
+    assert video.exists() and not wav.exists()  # audio gone even though the video was locked
+
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    result = w._process_file(video, watcher["archive"], participant_id="me")
+    assert result["skipped"] is True and not video.exists()
+
+
+def test_reprocess_discards_stale_wav_and_files(env, watcher, monkeypatch):
+    import mirror.enrich as enrich_mod
+    real = enrich_mod.enrich_session
+    seen = {}
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(enrich_mod, "enrich_session", interrupted)
+    video = _video(watcher["inbox"])
+    with pytest.raises(KeyboardInterrupt):
+        w._process_file(video, watcher["archive"], participant_id="me")
+    stale = env["data_dir"] / "audio" / f"{video.stem}.wav"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"TRUNCATED")  # ffmpeg was cut off mid-extraction
+
+    def recording(session_id, **k):
+        seen["stale_wav_present"] = stale.exists()
+        return real(session_id, **k)
+    monkeypatch.setattr(enrich_mod, "enrich_session", recording)
+    assert w._process_file(video, watcher["archive"], participant_id="me")["deleted"] is True
+    assert seen["stale_wav_present"] is False
+
+
+def test_discard_session_removes_its_files_only_inside_data_dir(env):
+    frames = env["data_dir"] / "frames" / "session_2026-09-27_20-00-00"
+    frames.mkdir(parents=True)
+    (frames / "reel_000_thumb.jpg").write_bytes(b"x")
+    (env["data_dir"] / "sessions").mkdir()
+    sjson = env["data_dir"] / "sessions" / "session_2026-09-27_20-00-00.json"
+    sjson.write_text("{}")
+    outside = env["tmp"] / "elsewhere" / "keep.jpg"
+    outside.parent.mkdir()
+    outside.write_bytes(b"y")
+    with get_connection(env["db_path"]) as conn:
+        add_participant(conn, "me")
+        sid = add_session(conn, "me", "video", "2026-09-27T20:00:00")
+        add_reel(conn, sid, reel_index=0, thumbnail_path=str(frames / "reel_000_thumb.jpg"))
+        add_reel(conn, sid, reel_index=1, thumbnail_path=str(outside))
+        w._discard_session(conn, sid, env["data_dir"])
+    assert not frames.exists() and not sjson.exists()
+    assert outside.exists()
+    with get_connection(env["db_path"]) as conn:
+        assert get_all_sessions(conn, "me") == []
