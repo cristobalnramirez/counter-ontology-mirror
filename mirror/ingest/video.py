@@ -164,6 +164,7 @@ def ingest_video(
     scene_threshold: float = 30.0,
     data_dir: Path = None,
     db_path: Path = None,
+    metadata: dict = None,
 ) -> dict:
     """Full video ingestion pipeline.
 
@@ -179,6 +180,8 @@ def ingest_video(
         scene_threshold: Sensitivity for scene change detection.
         data_dir: Base data directory. Defaults to ./data.
         db_path: Database path override.
+        metadata: Optional JSON-able dict stored in sessions.metadata
+            (the inbox watcher stores the source file's sha256 here for dedup).
 
     Returns:
         Session summary dict.
@@ -224,6 +227,7 @@ def ingest_video(
             conn, participant_id, "video", session_date,
             duration_sec=total_duration,
             source_file=str(video_path),
+            metadata=metadata,
         )
 
         # Step 3: Process each scene/reel

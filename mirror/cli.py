@@ -941,6 +941,33 @@ def enrich_status():
     )
 
 
+@enrich.command("text-clip")
+@click.option("--session", "-s", type=int, default=None, help="Session ID")
+@click.option("--participant", "-p", default=None, help="All sessions for a participant")
+@click.option("--all", "all_sessions", is_flag=True, help="All sessions for all participants")
+@click.option("--force", is_flag=True, help="Re-embed even if embeddings exist")
+def enrich_text_clip(session, participant, all_sessions, force):
+    """Embed OCR and transcript text with CLIP so text joins the visual wave space.
+
+    Run after enrichment (OCR, transcribe). Also fills caption embeddings for
+    browser sessions ingested with --no-embeddings.
+    """
+    from mirror.enrich.text_clip import embed_reel_texts, embed_texts_all_sessions
+
+    if session:
+        counts = embed_reel_texts(session, force=force)
+        console.print(f"Session {session}: {counts['ocr']} OCR, {counts['transcript']} transcript, "
+                      f"{counts['caption']} caption embeddings written.")
+    elif participant or all_sessions:
+        totals = embed_texts_all_sessions(participant if not all_sessions else None, force=force)
+        console.print(f"{totals['sessions']} sessions: {totals['ocr']} OCR, "
+                      f"{totals['transcript']} transcript, {totals['caption']} caption embeddings written.")
+    else:
+        console.print("[yellow]Specify --session, --participant, or --all[/yellow]")
+        return
+    console.print("[dim]Next: mirror waves compute -p <participant>[/dim]")
+
+
 @enrich.command("transcribe")
 @click.option("--session", "-s", type=int, default=None, help="Session ID to transcribe")
 @click.option("--participant", "-p", default=None, help="Transcribe all sessions for participant")
@@ -1705,33 +1732,45 @@ def waves_rename(run_id, wave_id, name):
 # --- WATCH commands ---
 
 @cli.command("watch")
-@click.option("--inbox", required=True, type=click.Path(),
-              help="Folder to watch for new video files (e.g. iCloud Drive inbox)")
+@click.option("--inbox", default=None, type=click.Path(),
+              help="Folder to watch. Default on Windows: iCloudDrive/Mirror/inbox "
+                   "(iCloud for Windows); on macOS: iCloud Drive/Mirror/inbox")
+@click.option("--participant", "-p", default="default", help="Participant ID")
 @click.option("--archive", default=None, type=click.Path(),
-              help="Folder for processed files (default: inbox/../archive)")
-@click.option("--no-annotate", is_flag=True, help="Skip LLM annotation after ingestion")
+              help="Folder for kept files (default: inbox/../archive)")
+@click.option("--annotate/--no-annotate", default=False, show_default=True,
+              help="Run LLM annotation on phone sessions (needs Ollama or an API key)")
 @click.option("--model", default="ollama:llama3.1:70b",
               help="LLM model for annotation (default: ollama:llama3.1:70b)")
-def watch(inbox, archive, no_annotate, model):
-    """Watch a folder for new recordings and auto-ingest them.
+@click.option("--keep-video", is_flag=True,
+              help="Keep the raw recording (moved to the archive) instead of deleting it")
+@click.option("--force", is_flag=True, help="Re-ingest files that were already ingested")
+def watch(inbox, participant, archive, annotate, model, keep_video, force):
+    """Watch a folder for phone recordings and MirrorGlass exports and auto-ingest them.
 
     \b
-    Closes the MirrorLite loop:
-        record on phone → iCloud sync → auto-ingest → enrich → annotate
+    Phone recording:  ingest -> enrich -> text-clip -> delete the raw video
+    MirrorGlass ZIP:  mirror ingest browser (same code path)
 
     \b
-    Example (iCloud Drive):
-        mirror watch --inbox "~/Library/Mobile Documents/iCloud~com~mirror~lite/Documents/Mirror/inbox/"
-
-    \b
-    Example (manual folder):
-        mirror watch --inbox ~/mirror-inbox/
+    Example (Windows, iCloud for Windows):
+        mirror watch -p me
+    Example (any folder):
+        mirror watch -p me --inbox ~/mirror-inbox/
     """
-    from mirror.tools.inbox_watcher import watch_inbox
+    from mirror.tools.inbox_watcher import watch_inbox, default_inbox
 
-    inbox_path = Path(inbox).expanduser()
+    if inbox:
+        inbox_path = Path(inbox).expanduser()
+    else:
+        try:
+            inbox_path = default_inbox()
+        except FileNotFoundError as e:
+            console.print(f"[red]{e}[/red]")
+            sys.exit(1)
     archive_path = Path(archive).expanduser() if archive else None
-    watch_inbox(inbox_path, archive=archive_path, annotate=not no_annotate, model=model)
+    watch_inbox(inbox_path, archive=archive_path, annotate=annotate, model=model,
+                participant_id=participant, keep_video=keep_video, force=force)
 
 
 if __name__ == "__main__":

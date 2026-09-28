@@ -1,17 +1,28 @@
 """
-Inbox watcher — monitors a folder for new video files and auto-ingests them.
+Inbox watcher: monitors a folder and auto-ingests whatever lands in it.
 
-Closes the MirrorLite loop: record on phone → iCloud sync → auto-ingest → enrich → annotate.
-Zero manual steps after the initial recording.
+Phone recordings (.mp4/.mov/.m4v), usually synced by iCloud for Windows:
+    ingest -> enrich (OCR, Whisper, engagement, ads, aesthetics, audio mood)
+           -> text-clip (CLIP text embeddings of OCR + transcript)
+           -> delete the source video
+Deletion comes last because OCR needs full-resolution frames from the video. It only
+happens when ingest and text-clip succeeded and enrichment had no errors; otherwise
+the video is kept in the archive and the reason is printed. --keep-video always keeps it.
+
+MirrorGlass exports (.zip/.json) go to `ingest_browser_session()`, the same function
+`mirror ingest browser` uses.
 
 Usage:
-    mirror watch --inbox ~/Library/Mobile\ Documents/iCloud~com~mirror~lite/Documents/Mirror/inbox/
-    mirror watch --inbox ~/mirror-inbox/
+    mirror watch -p me                      # Windows: iCloudDrive/Mirror/inbox by default
+    mirror watch -p me --inbox ~/mirror-inbox/
 """
 
+import hashlib
+import re
 import shutil
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from rich.console import Console
@@ -23,6 +34,87 @@ BROWSER_EXTENSIONS = {".zip", ".json"}  # MirrorGlass exports
 WATCHED_EXTENSIONS = VIDEO_EXTENSIONS | BROWSER_EXTENSIONS
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
+
+# Text-producing features: their output feeds visual waves and cannot be
+# recomputed once the video is gone, so a skip blocks deletion too.
+_TEXT_FEATURES = ("ocr", "transcribe")
+
+_MIRROR_SESSION_RE = re.compile(
+    r"^mirror_session_(\d{4}-\d{2}-\d{2})[T_ ](\d{2})[-:.](\d{2})[-:.](\d{2})"
+    r"(?:[.,]\d+)?(Z|[+-]\d{2}[-:]?\d{2})?", re.IGNORECASE)
+_RPREPLAY_RE = re.compile(r"^RPReplay_Final(\d{9,11})", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Paths, dates, hashes
+# ---------------------------------------------------------------------------
+
+def windows_inbox_candidates(home: Path = None) -> list[Path]:
+    """Where iCloud for Windows puts iCloud Drive, newest layout first."""
+    home = Path(home) if home else Path.home()
+    return [home / "iCloudDrive" / "Mirror" / "inbox",
+            home / "iCloud Drive" / "Mirror" / "inbox"]
+
+
+def default_inbox(platform: str = None, home: Path = None) -> Path:
+    """Default inbox for this platform. Raises FileNotFoundError with the candidates."""
+    platform = platform or sys.platform
+    home = Path(home) if home else Path.home()
+    if platform == "win32":
+        candidates = windows_inbox_candidates(home)
+        for c in candidates:
+            if c.is_dir():
+                return c
+        for c in candidates:  # iCloud Drive is there but Mirror/inbox is not yet
+            if c.parent.parent.is_dir():
+                c.mkdir(parents=True, exist_ok=True)
+                return c
+        raise FileNotFoundError(
+            "iCloud Drive not found. Install iCloud for Windows and turn on iCloud Drive, "
+            "or pass --inbox. Looked for:\n  " + "\n  ".join(str(c) for c in candidates)
+        )
+    if platform == "darwin":
+        return home / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "Mirror" / "inbox"
+    raise FileNotFoundError("No default inbox on this platform; pass --inbox.")
+
+
+def parse_session_date(filename: str) -> str | None:
+    """Session start from the filename (iCloud sync rewrites mtime, so mtime lies).
+
+    mirror_session_2026-09-27T20-15-03.mp4   Shortcut 2 (dashes: Windows-safe)
+    mirror_session_2026-09-27T20:15:03-05:00 ISO 8601 with colons and offset
+    RPReplay_Final1695846000.mp4             iOS default, unix seconds
+    Returns local wall time as an ISO string, or None.
+    """
+    name = Path(filename).name
+    m = _MIRROR_SESSION_RE.match(name)
+    if m:
+        date, hh, mm, ss, tz = m.groups()
+        try:
+            dt = datetime.fromisoformat(f"{date}T{hh}:{mm}:{ss}")
+            if tz:
+                tz = "+00:00" if tz.upper() == "Z" else tz
+                sign, digits = tz[0], re.sub(r"\D", "", tz)
+                dt = datetime.fromisoformat(f"{date}T{hh}:{mm}:{ss}{sign}{digits[:2]}:{digits[2:4]}")
+                dt = dt.astimezone().replace(tzinfo=None)
+            return dt.isoformat(timespec="seconds")
+        except ValueError:
+            return None
+    m = _RPREPLAY_RE.match(name)
+    if m:
+        try:
+            return datetime.fromtimestamp(int(m.group(1))).isoformat(timespec="seconds")
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def file_sha256(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 def _wait_for_stable(path: Path, poll_interval: float = 1.0, stable_seconds: float = 2.0):
@@ -43,7 +135,45 @@ def _wait_for_stable(path: Path, poll_interval: float = 1.0, stable_seconds: flo
     return True
 
 
-def _process_browser_export(path: Path, participant_id: str = "default") -> dict | None:
+def _archive(path: Path, archive_dir: Path) -> Path:
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    target = archive_dir / path.name
+    counter = 1
+    while target.exists():
+        target = archive_dir / f"{path.stem}_{counter}{path.suffix}"
+        counter += 1
+    shutil.move(str(path), str(target))
+    return target
+
+
+def deletion_blockers(enrich_results: dict | None) -> list[str]:
+    """Reasons the source video must be kept after enrichment."""
+    if enrich_results is None:
+        return ["enrichment did not run"]
+    reasons = []
+    for feature, status in enrich_results.items():
+        status = str(status)
+        if status.startswith("error"):
+            reasons.append(f"{feature} failed ({status[len('error: '):]})")
+        elif feature in _TEXT_FEATURES and status.startswith("skipped"):
+            reasons.append(f"{feature} was skipped and needs the video to run later")
+    return reasons
+
+
+def _delete_source(path: Path, data_dir: Path):
+    """Delete the recording and the session WAV extracted from it."""
+    path.unlink()
+    wav = Path(data_dir) / "audio" / f"{path.stem}.wav"
+    if wav.exists():
+        wav.unlink()
+
+
+# ---------------------------------------------------------------------------
+# Processing
+# ---------------------------------------------------------------------------
+
+def _process_browser_export(path: Path, participant_id: str = "default",
+                            force: bool = False) -> dict | None:
     """Ingest a MirrorGlass ZIP/JSON via the same core function as `mirror ingest browser`.
 
     On success the export is deleted: Mirror keeps screenshots, embeddings, and
@@ -57,7 +187,7 @@ def _process_browser_export(path: Path, participant_id: str = "default") -> dict
 
     try:
         from mirror.ingest.browser import ingest_browser_session
-        result = ingest_browser_session(path, participant_id, data_dir=DATA_DIR)
+        result = ingest_browser_session(path, participant_id, force=force, data_dir=DATA_DIR)
     except Exception as e:
         console.print(f"  [red]Browser ingest failed, keeping {path.name}: {e}[/red]")
         return None
@@ -74,107 +204,137 @@ def _process_browser_export(path: Path, participant_id: str = "default") -> dict
     return result
 
 
-def _process_file(
-    path: Path,
-    archive_dir: Path,
-    annotate: bool = True,
-    model: str = "ollama:llama3.1:70b",
-    participant_id: str = "default",
-):
-    """Route one inbox file: browser exports to browser ingest, videos to the video pipeline."""
-    if path.suffix.lower() in BROWSER_EXTENSIONS:
-        _process_browser_export(path, participant_id)
-        return
-    console.print(f"\n[bold green]Mirror[/bold green] New recording: {path.name}")
+def _process_video(path: Path, archive_dir: Path, participant_id: str = "default",
+                   annotate: bool = False, model: str = "ollama:llama3.1:70b",
+                   keep_video: bool = False, force: bool = False) -> dict | None:
+    """ingest -> enrich -> text-clip -> (annotate) -> delete or archive the video."""
+    from mirror.db.models import get_connection, find_session_by_metadata, delete_session
 
-    # Wait for file to finish writing
+    console.print(f"\n[bold green]Mirror[/bold green] New recording: {path.name}")
     console.print("  [dim]Waiting for file to stabilize...[/dim]")
     if not _wait_for_stable(path):
         console.print(f"  [red]File disappeared: {path.name}[/red]")
-        return
+        return None
+    console.print(f"  Size: {path.stat().st_size / (1024 * 1024):.1f} MB")
 
-    file_size_mb = path.stat().st_size / (1024 * 1024)
-    console.print(f"  Size: {file_size_mb:.1f} MB")
+    digest = file_sha256(path)
+    with get_connection() as conn:
+        existing = find_session_by_metadata(conn, participant_id, "video", "source_sha256", digest)
+        if existing and force:
+            delete_session(conn, existing["id"])
+            console.print(f"  [dim]--force: deleted previous session {existing['id']}[/dim]")
+    if existing and not force:
+        console.print(
+            f"  [yellow]Already ingested as session {existing['id']} (same file hash); "
+            f"skipping. Use --force to re-ingest.[/yellow]"
+        )
+        if keep_video:
+            _archive(path, archive_dir)
+        else:
+            path.unlink()
+            console.print(f"  [dim]Removed duplicate {path.name}.[/dim]")
+        return {"skipped": True, "session_id": existing["id"]}
 
     # 1. Ingest
-    console.print("  [bold]Ingesting...[/bold]")
+    session_date = parse_session_date(path.name)
     try:
         from mirror.ingest.video import ingest_video
-
         result = ingest_video(
             str(path),
             participant_id=participant_id,
+            session_date=session_date,
             save_thumbnails=True,
             generate_embeddings=True,
             scene_threshold=30.0,
             data_dir=DATA_DIR,
+            metadata={"source_sha256": digest, "source_name": path.name},
         )
     except Exception as e:
-        console.print(f"  [red]Ingestion failed: {e}[/red]")
-        return
-
+        console.print(f"  [red]Ingestion failed, keeping {path.name}: {e}[/red]")
+        return None
     if not result or not isinstance(result, dict) or not result.get("session_id"):
-        console.print("  [red]Ingestion returned no session[/red]")
-        return
-
+        console.print(f"  [red]Ingestion returned no session; keeping {path.name}[/red]")
+        return None
     session_id = result["session_id"]
-    reel_count = result.get("reel_count", "?")
-    console.print(f"  Session {session_id}: {reel_count} reels detected")
+    console.print(f"  Session {session_id}: {result.get('reel_count', '?')} reels detected")
 
-    # 2. Enrich
+    # 2. Enrich (OCR needs the full-resolution video, so this runs before any deletion)
     console.print("  [bold]Enriching...[/bold]")
     try:
         from mirror.enrich import enrich_session
-
-        enrich_session(session_id, features=["all"], data_dir=DATA_DIR)
+        enrich_results = enrich_session(session_id, features=["all"], data_dir=DATA_DIR)
     except Exception as e:
-        console.print(f"  [yellow]Enrichment error (continuing): {e}[/yellow]")
+        console.print(f"  [yellow]Enrichment error: {e}[/yellow]")
+        enrich_results = None
 
-    # 3. Annotate (if enabled and interpret module is available)
-    ann_count = 0
+    # 3. Text-clip: CLIP text embeddings of OCR + transcript (after the phases, CLIP only)
+    text_ok, text_counts = False, {}
+    try:
+        from mirror.enrich.text_clip import embed_reel_texts
+        text_counts = embed_reel_texts(session_id)
+        text_ok = True
+        console.print(f"  Text embedded: {text_counts.get('ocr', 0)} OCR, "
+                      f"{text_counts.get('transcript', 0)} transcript")
+    except Exception as e:
+        console.print(f"  [yellow]Text embedding failed: {e}[/yellow]")
+
+    # 4. Annotate (off by default for phone sessions in this build)
     if annotate:
         console.print(f"  [bold]Annotating with {model}...[/bold]")
         try:
-            from mirror.db.models import get_connection
+            from mirror.db.models import get_connection as _gc
             from mirror.interpret.annotate import annotate_session
-
-            with get_connection() as conn:
-                ann_count = annotate_session(conn, session_id, model=model)
-        except ImportError:
-            console.print("  [yellow]Interpret module not available — skipping annotation[/yellow]")
+            with _gc() as conn:
+                annotate_session(conn, session_id, model=model)
         except Exception as e:
             console.print(f"  [yellow]Annotation error (continuing): {e}[/yellow]")
 
-    # 4. Archive the processed file
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = archive_dir / path.name
-    # Handle name collision
-    if archive_path.exists():
-        stem = path.stem
-        suffix = path.suffix
-        counter = 1
-        while archive_path.exists():
-            archive_path = archive_dir / f"{stem}_{counter}{suffix}"
-            counter += 1
-    shutil.move(str(path), str(archive_path))
-    console.print(f"  Archived to: {archive_path.name}")
+    # 5. Discard or keep the raw video
+    reasons = deletion_blockers(enrich_results)
+    if not text_ok:
+        reasons.append("text embedding failed")
+    deleted = False
+    if keep_video:
+        target = _archive(path, archive_dir)
+        console.print(f"  Kept video (--keep-video): {target.name}")
+    elif reasons:
+        target = _archive(path, archive_dir)
+        console.print(f"  [yellow]Kept video in archive ({target.name}) because: "
+                      f"{'; '.join(reasons)}[/yellow]")
+    else:
+        _delete_source(path, DATA_DIR)
+        deleted = True
+        console.print(f"  Deleted source video {path.name}; kept thumbnails, embeddings, and text.")
 
-    # 5. Summary
-    ann_str = f", {ann_count} annotations" if annotate and ann_count else ""
-    console.print(
-        f"  [bold green]Done:[/bold green] Session {session_id} — "
-        f"{reel_count} reels{ann_str}"
-    )
+    console.print(f"  [bold green]Done:[/bold green] session {session_id}. "
+                  f"[dim]Next: mirror waves compute -p {participant_id}[/dim]")
+    return {"skipped": False, "session_id": session_id, "deleted": deleted,
+            "kept_reasons": reasons, "text_counts": text_counts}
+
+
+def _process_file(path: Path, archive_dir: Path, annotate: bool = False,
+                  model: str = "ollama:llama3.1:70b", participant_id: str = "default",
+                  keep_video: bool = False, force: bool = False):
+    """Route one inbox file: browser exports to browser ingest, videos to the video pipeline."""
+    suffix = path.suffix.lower()
+    if suffix in BROWSER_EXTENSIONS:
+        return _process_browser_export(path, participant_id, force=force)
+    if suffix in VIDEO_EXTENSIONS:
+        return _process_video(path, archive_dir, participant_id=participant_id,
+                              annotate=annotate, model=model, keep_video=keep_video, force=force)
+    return None
 
 
 def watch_inbox(
     inbox: Path,
     archive: Path | None = None,
-    annotate: bool = True,
+    annotate: bool = False,
     model: str = "ollama:llama3.1:70b",
     participant_id: str = "default",
+    keep_video: bool = False,
+    force: bool = False,
 ):
-    """Watch a folder for new video files and auto-ingest them."""
+    """Watch a folder for new recordings and exports and auto-ingest them."""
     try:
         from watchdog.events import FileSystemEventHandler
         from watchdog.observers import Observer
@@ -194,17 +354,20 @@ def watch_inbox(
         console.print(f"[dim]Created inbox: {inbox}[/dim]")
 
     console.print(f"[bold green]Mirror[/bold green] Watching: {inbox}")
+    console.print(f"  Participant: {participant_id}")
     console.print(f"  Archive: {archive_dir}")
+    console.print(f"  Raw video: {'kept' if keep_video else 'deleted after processing'}")
     console.print(f"  Annotate: {'yes (' + model + ')' if annotate else 'no'}")
-    console.print(f"  Press Ctrl+C to stop.\n")
+    console.print("  Press Ctrl+C to stop.\n")
 
-    # Process any existing files in the inbox
+    kwargs = dict(annotate=annotate, model=model, participant_id=participant_id,
+                  keep_video=keep_video, force=force)
+
     existing = [f for f in inbox.iterdir() if f.suffix.lower() in WATCHED_EXTENSIONS]
     if existing:
         console.print(f"[dim]Found {len(existing)} existing file(s) in inbox[/dim]")
         for f in sorted(existing):
-            _process_file(f, archive_dir, annotate=annotate, model=model,
-                          participant_id=participant_id)
+            _process_file(f, archive_dir, **kwargs)
 
     class Handler(FileSystemEventHandler):
         def on_created(self, event):
@@ -212,8 +375,7 @@ def watch_inbox(
                 return
             path = Path(event.src_path)
             if path.suffix.lower() in WATCHED_EXTENSIONS:
-                _process_file(path, archive_dir, annotate=annotate, model=model,
-                              participant_id=participant_id)
+                _process_file(path, archive_dir, **kwargs)
 
         def on_moved(self, event):
             # iCloud may create a temp file and rename it
@@ -221,8 +383,7 @@ def watch_inbox(
                 return
             path = Path(event.dest_path)
             if path.suffix.lower() in WATCHED_EXTENSIONS:
-                _process_file(path, archive_dir, annotate=annotate, model=model,
-                              participant_id=participant_id)
+                _process_file(path, archive_dir, **kwargs)
 
     observer = Observer()
     observer.schedule(Handler(), str(inbox), recursive=False)

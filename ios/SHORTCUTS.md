@@ -1,39 +1,56 @@
-# Mirror iOS Shortcuts (companion to MirrorLite)
+# Mirror iOS Shortcuts
 
-ReplayKit broadcast extensions CANNOT be started programmatically — Apple requires the user to tap the system broadcast picker. So a Shortcut can't fully automate recording. But it can reduce friction in two places:
+**iOS does not let a shortcut or an automation start or stop a screen recording.**
+Screen Recording is not exposed as a Shortcuts action, and Siri sends you to Control Center
+instead (still true on iOS 26). Starting the recording is always one tap in Control Center.
+What Shortcuts can do is remind you, and move the finished recording to Mirror.
 
-## Shortcut 1: "Mirror Remind" (Personal Automation)
+Action names below can differ slightly between iOS versions.
 
-**Trigger:** When Instagram is opened
-**Actions:**
-1. Show notification: "🪞 Start Mirror broadcast from Control Center"
-2. (Optional) Wait 1 second → Open Control Center (not possible via Shortcuts — just the reminder is enough)
+---
 
-**Purpose:** You WILL forget to start the broadcast. This fires every time Instagram opens until it becomes habit. After a week, disable it.
+## Shortcut 1: "Mirror Remind" (automation)
 
-**Setup:** Settings → Shortcuts → Automation → + → App → Instagram → Is Opened → Run Immediately (no confirmation)
+Fires every time Instagram opens so you don't forget to record.
 
-## Shortcut 2: "Mirror Capture Complete" (manual trigger, add to home screen)
+1. Shortcuts → **Automation** → **+** → **App** → choose **Instagram** → **Is Opened**
+2. **Run Immediately** (not "Run After Confirmation"), turn off "Notify When Run"
+3. Add action **Show Notification**:
+   `Recording? Control Center → Screen Recording. Focus on.`
 
-**Trigger:** Run from home screen widget or share sheet
-**Actions:**
-1. Get latest screen recording from Photos (filter: last 30 min, media type: video, sort by creation date)
-2. Copy to iCloud Drive → Mirror/inbox/
-3. Rename to: `mirror_session_[Current Date ISO8601].mp4`
-4. Show notification: "📤 Session saved to Mirror inbox"
-5. (Optional) Delete from Photos to save space
+Turn it off once recording is a habit.
 
-**Purpose:** Fallback for when iCloud Drive auto-save from the app isn't working, or if you end up using iOS built-in screen recording instead of the broadcast extension for a quick session.
+## Shortcut 2: "Send to Mirror" (run it after each session)
 
-## Shortcut 3: "Quick Scroll Session" (widget)
+Copies the newest recording to `iCloud Drive/Mirror/inbox/` with a name Mirror can read the
+session time from, then removes it from Photos.
 
-**Trigger:** Home screen widget tap
-**Actions:**
-1. Start screen recording (iOS built-in — NOT the broadcast extension)
-2. Wait 300 seconds (5 minutes — adjustable)
-3. Stop screen recording
-4. Run Shortcut 2 ("Mirror Capture Complete")
+1. **Find Photos**
+   - Filter: **Media Type** is **Video**
+   - Filter: **Creation Date** is in the last **2 hours** (so it never grabs an old video)
+   - Sort by **Creation Date**, **Latest First**, **Limit** 1
+2. **Format Date**: Current Date, Date Format **Custom**, `yyyy-MM-dd'T'HH-mm-ss`
+   (dashes, not colons: Windows cannot store colons in file names, so iCloud for Windows
+   would fail to sync a name like `20:15:03`)
+3. **Set Name** of the Photos from step 1 to `mirror_session_` + Formatted Date + `.mp4`
+4. **Save File** (the renamed file): turn off **Ask Where to Save**, set the destination
+   folder to iCloud Drive → **Mirror** → **inbox**
+5. **Delete Photos**: the Photos from step 1 (iOS asks you to confirm each time)
+6. **Show Notification**: `Sent to Mirror`
 
-**Purpose:** Quick-and-dirty capture without opening MirrorLite. Uses iOS built-in screen recording which IS controllable from Shortcuts (unlike broadcast extensions). Limitation: captures everything including notifications and status bar. The MirrorLite broadcast extension is cleaner, but this works as a backup or for lazy sessions.
+Add it to the Home Screen or the share sheet so it's one tap away.
 
-**Note:** iOS built-in screen recording from Shortcuts DOES capture audio from apps (Instagram's audio track) but does NOT capture microphone audio unless you toggle it on. App audio is what we want.
+Deleted videos sit in Photos' **Recently Deleted** album for 30 days. Empty it to discard
+them for real (Photos → Albums → Recently Deleted → Select → Delete All).
+
+If you skip Shortcut 2 and save recordings to the inbox another way, iOS's default name
+(`RPReplay_Final<number>.mp4`) also works: Mirror reads the session time from it.
+
+---
+
+## MirrorLite (parked)
+
+MirrorLite, the personal broadcast-extension app in `ios/MirrorLite/`, needs Xcode on a Mac to
+install. The broadcast extension cannot be started by a shortcut either; it is started from
+Control Center's broadcast picker (long-press Screen Recording, choose MirrorLite). The
+built-in recording path above does not need it.

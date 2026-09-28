@@ -1,47 +1,34 @@
-# iOS Screen Recording Automation
+# iOS Screen Recording for Mirror
 
 ## Overview
 
-This guide creates an iOS Shortcut automation that automatically starts recording your screen when you open Instagram (or TikTok) and stops when you close it.
+Record your Instagram scrolling with iOS's built-in screen recorder, send it to Mirror, and
+let the laptop do the rest. For the full phone-to-Windows setup, see
+[`PHONE_TO_WINDOWS.md`](PHONE_TO_WINDOWS.md).
 
 No app needed. No jailbreak. Uses built-in iOS features.
 
+**Recording starts by hand.** iOS does not expose screen recording to Shortcuts or to
+automations, so nothing can start or stop it for you (Siri also sends you to Control Center).
+What Shortcuts can do is remind you when Instagram opens and move the finished recording to
+Mirror: see [`SHORTCUTS.md`](SHORTCUTS.md).
+
 ## Prerequisites
 
-- iPhone running iOS 16+ (iOS 17+ recommended)
-- Shortcuts app installed (comes with iOS)
-- Screen Recording enabled in Control Center
+- iPhone running iOS 17+
+- Shortcuts app (comes with iOS)
+- Screen Recording added to Control Center (Settings → Control Center)
 
-## Setup: Auto-Record on Instagram Open
+## Recording a session
 
-### Automation 1: Start Recording
+1. Turn on Do Not Disturb or your scrolling Focus.
+2. Open Control Center → tap **Screen Recording** → wait for the 3-second countdown.
+3. Open Instagram and scroll.
+4. Stop: tap the red indicator at the top of the screen → **Stop**.
+5. Run the **Send to Mirror** shortcut (Shortcut 2 in `SHORTCUTS.md`).
 
-1. Open **Shortcuts** app
-2. Tap **Automation** tab (bottom)
-3. Tap **+** → **New Automation**
-4. Scroll down and select **App**
-5. Tap **Choose** → search for **Instagram** → select it
-6. Ensure **Is Opened** is checked
-7. Set to **Run Immediately** (toggle off "Ask Before Running")
-8. Tap **Next**
-9. Tap **Add Action**
-10. Search for **"Record Screen"**
-11. Select **Start Recording Screen**
-12. Tap **Done**
-
-### Automation 2: Stop Recording
-
-1. Tap **+** → **New Automation** again
-2. Select **App** → **Instagram** → check **Is Closed**
-3. Set to **Run Immediately**
-4. Tap **Next**
-5. Add Action: search for **"Record Screen"** → select **Stop Recording Screen**
-6. (Optional) Add Action: **Save to Photo Album** → choose a specific album (e.g., "Mirror Sessions")
-7. Tap **Done**
-
-### For TikTok
-
-Repeat both automations above but select **TikTok** instead of Instagram. You can have automations for multiple apps simultaneously.
+The **Mirror Remind** automation (Shortcut 1) shows a notification each time Instagram opens,
+so you don't forget step 2. It cannot start the recording itself.
 
 ## Important Notes
 
@@ -73,14 +60,17 @@ The recording captures your **entire screen**, including:
 - Any notifications that appear (use DND!)
 - Any apps you switch to (stay in Instagram during sessions)
 
+App sound is recorded (keep Instagram's sound on: transcripts and audio mood need it).
+The microphone is off unless you turn it on: long-press Screen Recording in Control Center to
+check. Leave it off.
+
 The recording does NOT capture:
-- Audio (by default — don't enable microphone)
 - Other people's screens
 - Anything not on your screen
 
 ### Privacy Reminder
 
-This recording is YOUR data, on YOUR device. No one has access to it unless you give it to them. The Mirror tool processes it locally and only extracts structured data (content categories, timing). Raw video stays on your device (encrypted or deleted after processing).
+This recording is YOUR data, on YOUR device. No one has access to it unless you give it to them. Mirror processes it locally and keeps thumbnails, embeddings, and text. With `mirror watch`, the raw video is deleted once processing succeeds. Deleted videos stay in Photos' Recently Deleted album for 30 days: empty it to discard them for real.
 
 ## Transferring Recordings to Computer
 
@@ -106,15 +96,12 @@ This recording is YOUR data, on YOUR device. No one has access to it unless you 
 
 ## Troubleshooting
 
-**Automation doesn't trigger:**
-- Check that the automation is enabled (not paused)
-- Check that "Run Immediately" is set (not "Ask Before Running")
-- Restart the Shortcuts app
+**Reminder notification doesn't appear:**
+- Check that the automation is enabled and set to Run Immediately
 - Some iOS versions require the phone to be unlocked for automations to fire
 
 **Recording doesn't start:**
-- Ensure Screen Recording is enabled in Settings → Control Center
-- Try manually starting a recording to verify it works
+- Ensure Screen Recording is in Control Center (Settings → Control Center)
 - Check available storage (Settings → General → iPhone Storage)
 
 **Recording is too large:**
@@ -127,26 +114,20 @@ This recording is YOUR data, on YOUR device. No one has access to it unless you 
 - Ensure the recording is in good quality (default iOS quality is fine)
 - Very slow scrolling may not trigger scene change detection — scroll at a normal pace
 
-## Advanced: Multiple Platforms
+## Other platforms
 
-You can set up automations for multiple apps:
-- Instagram → starts recording
-- TikTok → starts recording
-- YouTube → starts recording
-
-Each app gets its own pair of automations (open → start, close → stop).
-
-**Note:** If you switch directly from Instagram to TikTok without going to the home screen, the "Is Closed" automation for Instagram may not fire. Best practice: close one app before opening another.
+The same flow works for TikTok or YouTube Shorts: start the recording, open the app, scroll,
+stop, send. Add a reminder automation per app if you want one.
 
 ## What Comes Next
 
 After you have a few recordings processed:
 
 ```bash
-# Generate your algorithmic profile
-mirror analyze profile
+# Cluster reels across sessions into visual waves
+mirror waves compute -p me
 
-# See the dashboard
+# See the dashboard (Waves page)
 mirror dashboard
 ```
 

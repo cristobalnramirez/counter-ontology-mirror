@@ -69,50 +69,27 @@ This generates your encryption keys:
 - **Private key**: KEEP THIS. It stays on your device. Never send it to anyone.
 - **Public key**: This can be shared with the researcher.
 
-## Step 4: Set Up iOS Screen Recording Automation
+## Step 4: Set Up iOS Screen Recording
 
-To automatically record when you open Instagram:
+iOS does not let Shortcuts or automations start a screen recording, so you start it by hand
+from Control Center. An automation can remind you when Instagram opens.
 
-### On iPhone
-
-1. Open the **Shortcuts** app
-2. Tap the **Automation** tab at the bottom
-3. Tap **+** (New Automation)
-4. Search for **App** → select it
-5. Choose **Instagram** (or TikTok)
-6. Select **Is Opened**
-7. Set **Run Immediately** (not "Ask Before Running")
-8. Tap **Next**
-9. Add action: **Start Recording Screen** (search for it)
-10. Save
-
-Now do the same for when Instagram closes:
-
-1. New Automation → **App** → **Instagram** → **Is Closed**
-2. Run Immediately
-3. Add action: **Stop Recording Screen**
-4. Add action: **Save to Photo Album** (optional, choose a specific album like "Mirror")
-5. Save
+1. Settings → Control Center → add **Screen Recording**
+2. (Optional reminder) Shortcuts → **Automation** → **+** → **App** → **Instagram** →
+   **Is Opened** → **Run Immediately** → add action **Show Notification**:
+   `Recording? Control Center → Screen Recording.`
 
 **Important:**
 - Turn on **Do Not Disturb** before scrolling. Otherwise notifications will appear in the recording.
-- The recording captures everything on your screen while Instagram is open.
+- The recording captures everything on your screen while it runs.
 - You'll see a red indicator while recording. This is normal.
-
-### Without Automation
-
-If you prefer manual control:
-1. Open Control Center
-2. Start screen recording
-3. Open Instagram, scroll for 5-15 minutes
-4. Stop recording
 
 ## Step 5: Record a Session
 
 1. Enable Do Not Disturb
-2. Open Instagram (recording starts automatically if you set up the automation)
-3. Scroll through Reels normally for 5-15 minutes
-4. Close Instagram (recording stops)
+2. Open Control Center → **Screen Recording** → wait for the countdown
+3. Open Instagram and scroll through Reels normally for 5-15 minutes
+4. Stop the recording (tap the red indicator → Stop)
 5. Transfer the recording to your computer
 
 ### Transferring the Recording
