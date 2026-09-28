@@ -6,7 +6,12 @@ Paste this into a Claude Code session with the `counter-ontology-mirror` repo lo
 
 Mirror is the visual layer of the Zeitgeist map. Zeitgeist reads text (Reddit, 4chan, Telegram). Mirror reads what forms visually first on Reels: aesthetics, templates, audio, motifs that circulate before the vocabulary reaches text platforms. The unit of analysis is the **wave**: a cluster of visually and textually similar reels that persists across sessions and has momentum at some timescale, including waves that are fading or dead.
 
-This build closes the desktop loop: **MirrorGlass export → `mirror ingest browser` → `mirror waves compute` → a "Waves" page in the dashboard showing sessions as stratigraphic columns colored by wave.**
+This build closes two loops that feed the same wave view:
+
+- **Desktop:** MirrorGlass export → `mirror ingest browser` → `mirror waves compute` → a "Waves" page in the dashboard showing sessions as stratigraphic columns colored by wave.
+- **Phone (Part 5; this is where most of Cris's scrolling happens):** iOS built-in screen recording → iCloud Drive → the inbox watcher on his Windows laptop → the existing `mirror ingest video` + enrichment → the same waves and the same page.
+
+Build Parts 0–4 first, then Part 5. Part 5 depends on the `reel_text_clip` table from Part 1.
 
 ## Decisions already made (Cris)
 
@@ -87,14 +92,17 @@ Store `session_start` in `sessions.metadata`. If the same participant already ha
 - `reel_ads` via `add_reel_ad()`: `is_sponsored`; `ad_type='paid_partnership'` if the caption contains "Paid partnership", else `'sponsored'` or `'organic'`.
 
 ### New table `reel_dom` (DOM-only fields; no ALTER TABLE)
-`id, reel_id (FK, cascade), account_hash, account_verified, caption, hashtags (JSON), audio_label, comment_count, is_reel, video_duration_sec, scroll_velocity_px_per_sec, pause_count, pause_duration_ms, liked, saved, shared, commented, tapped_profile, interaction_events (JSON), caption_clip_embedding (JSON, 512-dim), created_at`.
+`id, reel_id (FK, cascade), account_hash, account_verified, caption, hashtags (JSON), audio_label, comment_count, is_reel, video_duration_sec, scroll_velocity_px_per_sec, pause_count, pause_duration_ms, liked, saved, shared, commented, tapped_profile, interaction_events (JSON), created_at`.
 
 Add `add_reel_dom / get_reel_dom / get_session_dom / get_participant_dom` in `models.py`. Add the table to `wipe_all()`, `get_audit_summary()`, and `migrate.py`'s `expected_tables`.
+
+### New table `reel_text_clip` (shared by the desktop and phone paths)
+`id, reel_id (FK, cascade), text_source TEXT ('caption' | 'ocr' | 'transcript'), text TEXT, embedding (JSON, 512-dim CLIP text), created_at`, unique on `(reel_id, text_source)`. Same CRUD pattern, and add it to `wipe_all()`, the audit summary, and `expected_tables`. Browser reels write a `caption` row. Phone reels write `ocr` and `transcript` rows in Part 5.
 
 **`account_hash`** = sha256(local salt + username). The salt is generated on first use and stored in `data/keys/account_salt` (already gitignored). Never store the plaintext handle anywhere, including logs.
 
 ### Caption text embedding (image and text in one space)
-Add `embed_text(text: str) -> np.ndarray` to `mirror/utils/vision.py`, using the already-loaded CLIP tokenizer and text encoder (ViT-B-32, same 512-dim space as the image embeddings). Truncate to CLIP's 77-token context. Normalize. Input text = caption + audio_label, joined; skip if empty. Keep the lazy-singleton pattern.
+Add `embed_text(text: str) -> np.ndarray` to `mirror/utils/vision.py`, using the already-loaded CLIP tokenizer and text encoder (ViT-B-32, same 512-dim space as the image embeddings). Truncate to CLIP's 77-token context. Normalize. Keep the lazy-singleton pattern. For browser reels, the input text is caption + audio_label, joined (skip if empty), stored as a `caption` row in `reel_text_clip`.
 
 ### CLI
 ```
@@ -117,7 +125,7 @@ def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
 ```
 
 1. Collect every reel for the participant that has an image embedding, across **all sessions and sources** (browser and video). Waves are cross-session by definition.
-2. Fused vector per reel = L2-normalize(image + `text_weight` × caption_clip_embedding) if a caption embedding exists, else the image embedding.
+2. Fused vector per reel = L2-normalize(image + `text_weight` × text), where text is the `caption` row from `reel_text_clip` if it exists, else the normalized mean of the `ocr` and `transcript` rows that exist. With no text rows, use the image embedding alone.
 3. Add a new function to `mirror/utils/clustering.py` (don't change `cluster_and_reduce`, which has other callers): UMAP to 10 dims (cosine) → sklearn HDBSCAN; plus a separate 2-D UMAP for plotting. Handle small N gracefully. Under ~30 reels, warn but still run.
 4. Each cluster is a wave. Noise (`-1`) is kept as the "unclustered" row, never dropped.
 
@@ -152,7 +160,7 @@ mirror waves rename RUN_ID WAVE_ID "name" # sets human_label
 In `mirror/dashboard/app.py`: add `"Waves"` to the sidebar radio list, enable the participant selector for it, and route to a new `render_waves(participant_id)`.
 
 1. **Header line, always visible:** "One algorithm's slice for one person. Not a sample of culture."
-2. **Stratigraphic columns (the core view):** Plotly figure. X = sessions in chronological order (labeled with date and time). Y = scroll position, reel 1 at top. Each reel is a rectangle whose height is proportional to dwell (toggle for uniform height), colored by wave. Colors stay consistent across columns: the top 12 waves by reel_count get distinct categorical colors, the rest share a muted tone, unclustered is gray. Hover shows reel index, wave label, dwell seconds, and the first 80 chars of the caption. A first-time viewer should see at a glance that the feed has recurring bands of structure.
+2. **Stratigraphic columns (the core view):** Plotly figure. X = sessions in chronological order (labeled with date, time, and source: `phone` for `source='video'`, `browser` for `source='browser'`). Add a source filter (all / phone / browser). The phone app and the laptop browser likely run different recommendation logic for the same account, so the two must stay distinguishable. Y = scroll position, reel 1 at top. Each reel is a rectangle whose height is proportional to dwell (toggle for uniform height), colored by wave. Colors stay consistent across columns: the top 12 waves by reel_count get distinct categorical colors, the rest share a muted tone, unclustered is gray. Hover shows reel index, wave label, dwell seconds, and the first 80 chars of the caption. A first-time viewer should see at a glance that the feed has recurring bands of structure.
 3. **Wave table:** label (human label if set, else auto), reels, sessions, first seen, last seen, dwell share next to reel share. Selecting a wave shows a thumbnail grid of its representative reels (`st.image` from `thumbnail_path`) and its per-session count series as a small bar chart.
 4. **Map (secondary, collapsed by default):** 2-D UMAP scatter colored by wave.
 5. **Empty state:** if there's no wave run, show the three commands to get there.
@@ -180,8 +188,46 @@ Tests must not load CLIP or UMAP models. Mock `vision.embed_image`, `vision.embe
 - `test_waves_per_session_counts_chronological`
 - `test_wipe_all_clears_new_tables`
 - `test_inbox_watcher_routes_zip_to_browser_ingest`
+- Part 5: `test_session_date_from_mirror_session_filename`, `test_session_date_from_rpreplay_filename`, `test_duplicate_video_hash_skipped`, `test_text_clip_rows_from_ocr_and_transcript`, `test_video_deleted_only_after_enrichment_succeeds`, `test_keep_video_flag_retains_source`, `test_watcher_participant_flag`, `test_windows_default_inbox_path` (mock the platform)
 
 ---
+
+## Part 5: Phone path (iOS built-in screen recording → Windows laptop)
+
+Cris scrolls mostly on his iPhone, and his laptop is Windows, so MirrorLite (which needs Xcode on a Mac) stays parked. The phone path uses **iOS built-in screen recording**, already documented in `ios/README.md` (auto-start and stop when Instagram opens and closes) and `ios/SHORTCUTS.md` (Shortcut 2 copies the latest recording to `iCloud Drive/Mirror/inbox/` as `mirror_session_<ISO8601>.mp4`). Recordings reach Windows through **iCloud for Windows**, which syncs iCloud Drive to a local folder. Nothing in this part needs a Mac.
+
+Most of the pipeline already exists: `mirror/tools/inbox_watcher.py` → `ingest_video()` (scene detection gives reel boundaries and dwell; CLIP gives image embeddings and thumbnails) → `enrich_session()` (OCR, Whisper, engagement OCR for like counts, ad detection, aesthetics, audio mood). This part wires that into waves and makes it behave on Windows.
+
+### 5a. Watcher changes (`inbox_watcher.py` and the `mirror watch` command)
+1. Add `-p/--participant` (currently hardcoded to `"default"`).
+2. Default inbox on Windows: `Path.home() / "iCloudDrive" / "Mirror" / "inbox"`. If it doesn't exist, check the other common iCloud for Windows location and print both candidates in the error. Keep the macOS default as is. `--inbox` still overrides.
+3. Default `--no-annotate` for phone sessions in this build. Ollama probably isn't running on the laptop, and waves don't need annotation.
+4. **Session date:** parse it from the filename before falling back to mtime (iCloud sync rewrites mtime). Support `mirror_session_<ISO8601>.mp4` (Shortcut 2) and iOS's default `RPReplay_Final<unix-seconds>.mp4`. Pass it as `session_date` to `ingest_video()`.
+5. **Dedup:** store the sha256 of the source file in `sessions.metadata` and skip a file whose hash already exists for that participant (`--force` re-ingests). `add_session()` already accepts `metadata`; pass it from `ingest_video()` via a new optional argument, keeping one code path with the CLI.
+
+### 5b. Text for phone reels
+After enrichment, for each reel write `reel_text_clip` rows: `ocr` from `reel_ocr.combined_text` and `transcript` from `reel_transcripts.transcript_text`, each embedded with `vision.embed_text()` and skipped if empty. Put this in one core function (e.g. `embed_reel_texts(session_id)` in `mirror/analyze/waves.py` or a small `mirror/enrich/text_clip.py`), called by the watcher after enrichment and by a standalone `mirror enrich text-clip --session/--all` command. Respect the orchestrator's memory phases: run it after Phase 3 with CLIP loaded, not alongside Whisper or easyocr.
+
+### 5c. Discard raw video (Cris's rule), in the right order
+OCR needs full-resolution frames, which come from the video, so deletion must come last:
+
+ingest → enrich (OCR, Whisper, engagement, ads, aesthetics, audio mood) → text-clip → **delete the source video**
+
+Delete only when ingest and text-clip succeeded. If enrichment partially failed, keep the video and print why. `--keep-video` keeps it and moves it to the archive as today. Thumbnails, embeddings, and text stay. Print one line confirming the deletion.
+
+### 5d. Setup doc for Cris (`ios/PHONE_TO_WINDOWS.md`)
+A short, numbered, non-technical guide:
+1. Install iCloud for Windows and turn on iCloud Drive.
+2. Create `iCloud Drive/Mirror/inbox/`.
+3. Set up the auto-record automation from `ios/README.md` and Shortcut 2 from `ios/SHORTCUTS.md`.
+4. Turn on a Focus mode (Do Not Disturb) while scrolling. Notification banners would otherwise be recorded (other people's messages end up in the data) and can create false reel boundaries.
+5. On the laptop, run `mirror watch -p me` (or leave it running) and `mirror waves compute -p me` after a few sessions.
+6. If OCR picks up Instagram UI text, check `mirror/enrich/config/ui_zones.yaml`. Its defaults target the iPhone 14/15 layout; note which phone model the zones were checked against.
+
+### Known limitations to document (don't solve)
+- Rewatches aren't detectable from a single-pass recording.
+- Like counts come from OCR and will be noisier than the browser path's DOM counts.
+- Scene detection can split one reel or merge two. Threshold tuning is a separate task.
 
 ## Guardrails
 
@@ -190,7 +236,7 @@ Tests must not load CLIP or UMAP models. Mock `vision.embed_image`, `vision.embe
 - No ALTER TABLE. New tables only, created with CREATE TABLE IF NOT EXISTS.
 - New dependencies: none expected (open_clip, umap-learn, and scikit-learn are already core).
 - Update `CLAUDE.md` (build status, key paths, common workflows) and the MirrorGlass README.
-- Commit in logical commits (Part 0, Part 1, Part 2, Part 3, tests) on a branch named `visual-waves-mvp`, push the branch, and don't merge. Run the full test suite before each commit.
+- Commit in logical commits (Part 0, Part 1, Part 2, Part 3, Part 5, tests) on a branch named `visual-waves-mvp`, push the branch, and don't merge. Run the full test suite before each commit.
 
 ## Definition of done
 
@@ -204,6 +250,8 @@ mirror dashboard
 
 The Waves page shows each session as a column of colored bands, with linger visible in band height, and a wave table he can click into to see the reels behind each wave.
 
+**Phone:** Cris opens Instagram on his iPhone (recording starts), scrolls, closes it (recording stops), runs Shortcut 2. With `mirror watch -p me` running on the Windows laptop, the recording is ingested, enriched, text-embedded, and deleted, leaving thumbnails, embeddings, and text. After `mirror waves compute -p me`, phone sessions appear as columns labeled `phone` next to the `browser` ones, clustered into the same waves.
+
 ## Out of scope
 
-`synthesize.py`; feeding captions into `annotate.py`; linking visual waves to Zeitgeist text waves; stable wave IDs across runs; the iOS apps; the contrastive learning model; tab-capture `.webm` conversion.
+`synthesize.py`; feeding captions into `annotate.py`; linking visual waves to Zeitgeist text waves; stable wave IDs across runs; MirrorLite and MirrorCapture (the phone path uses built-in iOS recording only); the contrastive learning model; tab-capture `.webm` conversion; scene-detection threshold tuning.
