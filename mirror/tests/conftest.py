@@ -59,6 +59,23 @@ def mock_clip(monkeypatch):
     monkeypatch.setattr(vision, "generate_tags", fake_generate_tags)
     monkeypatch.setattr(vision, "embed_texts", fake_embed_texts)
     monkeypatch.setattr(vision, "embed_text", fake_embed_text)
+
+    # Discourse model (sentence-transformers) faked the same way: a group's vector
+    # is the normalized mean of deterministic per-piece vectors.
+    from mirror.utils import embeddings
+    calls["discourse"] = 0
+
+    def fake_embed_discourse_groups(groups):
+        out = []
+        for pieces in groups:
+            calls["discourse"] += 1
+            vecs = [_vec_from_seed("dsc:" + p.lower(), dim=embeddings.DISCOURSE_DIM)
+                    for p in pieces] or [np.zeros(embeddings.DISCOURSE_DIM, dtype=np.float32)]
+            v = np.mean(vecs, axis=0)
+            out.append(v / (np.linalg.norm(v) or 1.0))
+        return np.stack(out) if out else np.zeros((0, embeddings.DISCOURSE_DIM), np.float32)
+
+    monkeypatch.setattr(embeddings, "embed_discourse_groups", fake_embed_discourse_groups)
     return calls
 
 

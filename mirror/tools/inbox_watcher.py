@@ -287,7 +287,8 @@ def _process_browser_export(path: Path, participant_id: str = "default",
 def _process_video(path: Path, archive_dir: Path, participant_id: str = "default",
                    annotate: bool = False, model: str = "ollama:llama3.1:70b",
                    keep_video: bool = False, force: bool = False) -> dict | None:
-    """ingest -> enrich -> text-clip -> (annotate) -> delete or archive the video."""
+    """ingest -> enrich (incl. comments) -> text-clip -> discourse -> (annotate) ->
+    delete or archive the video."""
     from mirror.db.models import get_connection, find_session_by_metadata
 
     console.print(f"\n[bold green]Mirror[/bold green] New recording: {path.name}")
@@ -371,6 +372,20 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
     except Exception as e:
         console.print(f"  [yellow]Text embedding failed: {e}[/yellow]")
 
+    # 3b. Discourse: full-length multilingual embeddings of what the reel says, and of
+    # the comments. Reads only the database, so a failure never keeps the video.
+    discourse_status = "ok"
+    try:
+        from mirror.enrich.discourse import embed_discourse_session
+        dcounts = embed_discourse_session(session_id)
+        console.print(f"  Discourse embedded: {dcounts.get('spoken', 0)} spoken, "
+                      f"{dcounts.get('onscreen', 0)} on-screen, "
+                      f"{dcounts.get('comments', 0)} with comments")
+    except Exception as e:
+        discourse_status = "failed"
+        console.print(f"  [yellow]Discourse embedding failed ({e}). Rerun later: "
+                      f"mirror enrich discourse --session {session_id}[/yellow]")
+
     # 4. Annotate (off by default for phone sessions in this build)
     if annotate:
         console.print(f"  [bold]Annotating with {model}...[/bold]")
@@ -393,6 +408,7 @@ def _process_video(path: Path, archive_dir: Path, participant_id: str = "default
         update_session_metadata(conn, session_id, {
             "pipeline": "incomplete" if reasons else "complete",
             "kept_reasons": reasons,
+            "discourse": discourse_status,
         })
     deleted = False
     if keep_video:

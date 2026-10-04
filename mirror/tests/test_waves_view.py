@@ -131,6 +131,6 @@ def test_page_renders_a_run(app_env, env):
     table = at.dataframe[0].value
     assert list(table["label"]) == ["meme · fyp", "unclustered"]
     # inspecting a wave works and does not raise
-    at.selectbox(key="waves_selected").set_value(0).run()
+    at.selectbox(key="waves_selected_visual").set_value(0).run()
     assert not at.exception
     assert any('mirror waves rename' in c.value for c in at.code)

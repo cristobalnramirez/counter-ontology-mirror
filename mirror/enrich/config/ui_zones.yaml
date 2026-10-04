@@ -101,3 +101,77 @@ ad_detection:
     cta_region:
       x_pct: [10, 90]
       y_pct: [85, 100]
+
+# Comment sheet (phone recordings).
+#
+# When you open the comments on a reel, a panel slides up over the lower part of
+# the screen. Mirror finds those frames so that (1) thumbnails and on-screen OCR
+# never come from the comment list, and (2) the comments can be read as text.
+#
+# Detection is two-stage. During ingest a cheap pixel test flags candidate frames:
+# a band near the bottom that is mostly one flat dark or light color (the sheet),
+# under a band near the top that is not (the video still showing above it). Then
+# `mirror enrich run --features comments` OCRs candidate frames and keeps only the
+# ones where a marker string below appears (sheet header or input box).
+#
+# CALIBRATION: these values are a first guess for the iPhone 14/15 Instagram and
+# TikTok layouts, not measured on a real recording yet. If comments are missed or
+# normal reels are flagged, adjust the pixel thresholds here.
+comment_sheet:
+  sample_hz: 4                   # candidate test runs this many times per second
+  panel_rows_pct: [58, 90]       # band always inside an open sheet
+  upper_rows_pct: [6, 34]        # band where the video still shows above the sheet
+  min_uniform: 0.62              # share of panel-band pixels at the sheet background level
+  max_uniform: 0.985             # a perfectly flat band has no comment text in it
+  level_tolerance: 14            # gray levels around the background that count as "flat"
+  dark_max: 70                   # dark-mode sheet background is darker than this
+  light_min: 200                 # light-mode sheet background is lighter than this
+  max_upper_uniform: 0.6         # above this the top is flat too: a full-screen card, not a sheet
+  min_span_sec: 0.75             # shorter flagged runs are ignored
+  max_gap_sec: 0.6               # flagged runs this close together merge into one span
+  ocr_interval_sec: 1.0          # comment OCR samples one frame per this many seconds of sheet
+  ocr_frames_per_reel: 8         # cap on comment OCR frames per reel
+  ocr_probe_frames: 2            # if this many sampled frames show no marker, stop on that reel
+  sheet_only_share: 0.9          # a "reel" that is this much sheet was a cut inside the comments
+
+  # Any OCR line containing one of these (lowercased) confirms the sheet is open.
+  markers:
+    - "comments"
+    - "add a comment"
+    - "add comment"
+    - "join the conversation"
+    - "start the conversation"
+    - "no comments yet"
+    - "comentarios"
+    - "agrega un comentario"
+    - "añade un comentario"
+    - "añadir comentario"
+    - "agregar comentario"
+    - "aún no hay comentarios"
+    - "comentários"
+    - "adicione um comentário"
+    - "commentaires"
+    - "ajouter un commentaire"
+
+  # Interface lines inside the sheet that are not comment text (regex, matched
+  # against the whole lowercased line).
+  ui_lines:
+    - "^(reply|replies|responder|respostas?|répondre)$"
+    - "^(view|ver|hide|ocultar)( \\d+)?( more| más)? (repl(y|ies)|respuestas?)( \\(\\d+\\))?$"
+    - "^(see|ver) (translation|traducción|tradução)$"
+    - "^(see more|ver más|translated|traducido)$"
+    - "^(liked by (the )?(creator|author)|le gusta al (autor|creador))$"
+    - "^(creator|author|autor|creador|pinned|fijado|pinned by (creator|author))$"
+    - "^(top comments|newest|most relevant|for you|following|más relevantes|recientes)$"
+    - "^(post|send|publicar|enviar|gif|typing)$"
+    - "^(\\d+ )?(comments?|comentarios?)$"
+    - "^[\\d.,]+\\s*[kmb]?\\s*(likes?|me gusta)?$"
+
+  # A token that follows a handle on its header line (time since posting, badges).
+  time_tokens:
+    - "\\d+\\s*[smhdwy]"
+    - "\\d+\\s*(min|mins|hr|hrs|sem|semanas?|d[ií]as?|horas?|años?|wk|wks)"
+    - "\\d+\\s*(s|m|h|d|w|y) ago"
+    - "\\d+-\\d+"
+    - "hace \\d+\\s*\\w*"
+    - "edited|editado|author|autor|creator|creador|verified|pinned|fijado|follow|seguir|ago|hace"

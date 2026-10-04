@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Lazy-loaded easyocr reader singleton
 _ocr_reader = None
+OCR_LANGUAGES = ["en", "es"]
 
 # Hashtag regex: # followed by word chars including unicode
 _HASHTAG_RE = re.compile(r"#[\w\u0080-\uFFFF]+")
@@ -50,10 +51,13 @@ def _load_ocr_reader():
         raise
 
     console.print("  Loading easyocr model...")
-    console.print("  [dim](First run downloads ~100MB English model. This only happens once.)[/dim]")
+    console.print("  [dim](First run downloads the English + Spanish (Latin script) model. "
+                  "This only happens once.)[/dim]")
 
     try:
-        _ocr_reader = easyocr.Reader(["en"], gpu=_has_gpu(), verbose=False)
+        # English + Spanish share easyocr's Latin-script recognizer; with ["en"]
+        # alone, accented Spanish text loses its accents or whole words.
+        _ocr_reader = easyocr.Reader(OCR_LANGUAGES, gpu=_has_gpu(), verbose=False)
     except Exception as e:
         if "download" in str(e).lower() or "network" in str(e).lower():
             console.print(
@@ -147,12 +151,17 @@ def ocr_reel(reel: dict, session: dict, data_dir: Path,
     if zones is None:
         zones = load_zones()
 
+    # Open comment sheet: frames there show the comment list, not the reel.
+    # (spans and thumb_in_sheet come from reel_comments, written at ingest)
+    sheet = reel.get("_comment_sheet") or {}
+    spans = sheet.get("sheet_spans") or []
+
     all_texts = []
     frames_processed = 0
 
     # --- Frame 1: thumbnail (already on disk) ---
     thumb_path = reel.get("thumbnail_path")
-    if thumb_path and Path(thumb_path).exists():
+    if thumb_path and Path(thumb_path).exists() and not sheet.get("thumb_in_sheet"):
         thumb_frame = cv2.imread(str(thumb_path))
         if thumb_frame is not None:
             texts = ocr_frame(thumb_frame, zones)
@@ -182,21 +191,17 @@ def ocr_reel(reel: dict, session: dict, data_dir: Path,
             reel_duration = scene["end_sec"] - scene["start_sec"]
 
             if reel_duration > 0.5:
-                # Mid frame
-                mid_sec = reel_start + reel_duration / 2.0
-                mid_frame = _extract_frame_at(video_path, mid_sec)
-                if mid_frame is not None:
-                    texts = ocr_frame(mid_frame, zones)
-                    all_texts.extend(texts)
-                    frames_processed += 1
-
-                # 75% frame
-                q3_sec = reel_start + reel_duration * 0.75
-                q3_frame = _extract_frame_at(video_path, q3_sec)
-                if q3_frame is not None:
-                    texts = ocr_frame(q3_frame, zones)
-                    all_texts.extend(texts)
-                    frames_processed += 1
+                from mirror.ingest.comment_sheet import clear_time
+                reel_end = scene["end_sec"]
+                # Mid frame, then 75% frame, each moved off the comment sheet
+                for fraction in (0.5, 0.75):
+                    t, clear = clear_time(reel_start, reel_end, spans, fraction)
+                    if not clear:
+                        continue  # the whole reel is comment sheet: nothing on-screen to read
+                    sampled = _extract_frame_at(video_path, t)
+                    if sampled is not None:
+                        all_texts.extend(ocr_frame(sampled, zones))
+                        frames_processed += 1
 
     # --- Deduplicate ---
     seen = set()
@@ -215,12 +220,12 @@ def ocr_reel(reel: dict, session: dict, data_dir: Path,
     # --- Extract hashtags ---
     hashtags = _HASHTAG_RE.findall(combined_text)
 
-    # --- Detect languages (from easyocr's detection) ---
-    # easyocr Reader was initialized with ['en']; language detection
-    # is implicit in the model used. For now we report 'en' if text found.
+    # --- Detected languages ---
+    # easyocr does not report a language per line; this lists the reader's languages
+    # when any text was found.
     detected_languages = []
     if unique_texts:
-        detected_languages = ["en"]
+        detected_languages = list(OCR_LANGUAGES)
 
     return {
         "extracted_texts": unique_texts,
@@ -369,6 +374,9 @@ def ocr_session(session_id: int, force: bool = False, show_zones: bool = False,
 
             # Run OCR
             try:
+                from mirror.db.models import get_reel_comments
+                with get_connection(db_path) as conn:
+                    reel = dict(reel, _comment_sheet=get_reel_comments(conn, reel_id))
                 result = ocr_reel(reel, session, data_dir, zones)
             except Exception as e:
                 logger.warning(f"OCR failed for reel {reel['reel_index']}: {e}")

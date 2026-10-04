@@ -398,3 +398,41 @@ def test_discard_session_removes_its_files_only_inside_data_dir(env):
     assert outside.exists()
     with get_connection(env["db_path"]) as conn:
         assert get_all_sessions(conn, "me") == []
+
+
+def test_watcher_embeds_discourse(env, watcher):
+    import json
+    result = w._process_file(_video(watcher["inbox"]), watcher["archive"], participant_id="me")
+    with get_connection(env["db_path"]) as conn:
+        n = conn.execute("SELECT COUNT(*) FROM reel_discourse WHERE text_source = 'spoken'").fetchone()[0]
+        meta = json.loads(conn.execute("SELECT metadata FROM sessions WHERE id = ?",
+                                       (result["session_id"],)).fetchone()[0])
+    assert n == 2
+    assert meta["discourse"] == "ok" and meta["pipeline"] == "complete"
+
+
+def test_discourse_failure_does_not_keep_the_video(env, watcher, monkeypatch):
+    import json
+    from mirror.enrich import discourse
+
+    def boom(*a, **k):
+        raise RuntimeError("model download failed")
+    monkeypatch.setattr(discourse, "embed_discourse_session", boom)
+    video = _video(watcher["inbox"])
+    result = w._process_file(video, watcher["archive"], participant_id="me")
+    assert not video.exists()                       # discourse reads the DB, not the video
+    with get_connection(env["db_path"]) as conn:
+        meta = json.loads(conn.execute("SELECT metadata FROM sessions WHERE id = ?",
+                                       (result["session_id"],)).fetchone()[0])
+    assert meta["discourse"] == "failed" and meta["pipeline"] == "complete"
+
+
+def test_comment_reading_failure_keeps_the_video(env, watcher):
+    watcher["state"]["enrich_results"] = {
+        "transcribe": "success", "ocr": "success", "aesthetics": "success",
+        "comments": "error: comments need the original recording",
+    }
+    video = _video(watcher["inbox"])
+    w._process_file(video, watcher["archive"], participant_id="me")
+    assert not video.exists()
+    assert list(watcher["archive"].glob("*.mp4"))   # kept in the archive, not deleted

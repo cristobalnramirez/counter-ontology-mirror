@@ -36,6 +36,7 @@ def run_migrations(db_path: Path = None) -> bool:
                 "reel_annotations", "annotation_corrections",
                 "reel_dom", "reel_text_clip",
                 "wave_runs", "reel_waves", "waves",
+                "reel_comments", "reel_discourse",
             ]
 
             existing = set()
@@ -83,6 +84,8 @@ def _ensure_indexes(conn):
         "CREATE INDEX IF NOT EXISTS idx_reel_text_clip_reel ON reel_text_clip(reel_id)",
         "CREATE INDEX IF NOT EXISTS idx_wave_runs_participant ON wave_runs(participant_id)",
         "CREATE INDEX IF NOT EXISTS idx_reel_waves_run ON reel_waves(run_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reel_comments_reel ON reel_comments(reel_id)",
+        "CREATE INDEX IF NOT EXISTS idx_reel_discourse_reel ON reel_discourse(reel_id)",
     ]
     for sql in indexes:
         conn.execute(sql)

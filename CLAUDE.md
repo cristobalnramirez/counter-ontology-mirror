@@ -45,6 +45,7 @@ mirror/
   cli.py               — Click CLI entry point (large file — append to relevant command group)
   ingest/
     video.py           — Scene detection + CLIP classification pipeline
+    comment_sheet.py   — Pixel test for an open comment sheet; keeps thumbnails off it
     browser.py         — MirrorGlass ZIP/folder/JSON -> DB (account handles salted-hashed)
     pull.py            — Firebase pull + MRCP v1 decrypt → data/incoming/
     instagram.py       — Instagram data export parser
@@ -62,6 +63,8 @@ mirror/
     audio_utils.py     — Shared audio extraction (ensure_session_audio)
     ui_zones.py        — UI exclusion zone definitions
     text_clip.py       — CLIP text embeddings of OCR/transcript/caption (reel_text_clip)
+    comments.py        — Read comments off the comment sheet as text only (reel_comments)
+    discourse.py       — Multilingual full-length text embeddings per source (reel_discourse)
     color_utils.py     — Color naming utilities
     config/
       ui_zones.yaml    — Device-specific UI regions
@@ -76,6 +79,7 @@ mirror/
     coherence.py       — Coherence score (currently single-dim HHI)
     compare.py         — Cross-participant comparison
     waves.py           — Visual waves: cross-session clusters of fused image+text CLIP vectors
+    discourse.py       — Discourse waves: clusters of what reels say; "no words" row (-2)
   tools/
     inbox_watcher.py   — Auto-ingest from the iCloud inbox: phone videos (ingest -> enrich ->
                          text-clip -> delete video) and MirrorGlass exports
@@ -84,7 +88,7 @@ mirror/
     migrate.py         — Idempotent migration runner (15+ tables)
   dashboard/
     app.py             — Streamlit dashboard
-    waves_view.py      — Waves page: stratigraphic session columns colored by wave
+    waves_view.py      — Waves page: both layers, wave inspector, look x message crosstab
   utils/
     vision.py          — CLIP inference (lazy-loaded singleton)
     embeddings.py      — Sentence transformers (lazy-loaded singleton)
@@ -139,9 +143,11 @@ mirror ingest browser mirror_<id>.zip -p me
 # Phone scrolling: watch the iCloud inbox (Windows default: iCloudDrive/Mirror/inbox)
 mirror watch -p me                 # --keep-video to keep raw recordings, --annotate to annotate
 
-# Visual waves across every session and source
-mirror waves compute -p me
-mirror waves list -p me
+# Waves across every session and source (visual + discourse)
+mirror waves compute -p me                  # --layer visual|discourse|all
+mirror waves list -p me --layer discourse
+mirror enrich discourse -p me               # re-embed what reels say (watcher does this)
+mirror enrich comments --session <id>       # read opened comment sheets (needs the video)
 mirror waves rename RUN_ID WAVE_ID "name"
 mirror enrich text-clip --session <id>   # embed OCR/transcript text (the watcher does this)
 
@@ -259,11 +265,16 @@ Killed features: hashtags (captions collapsed during scroll), faces (low value o
   dashboard Waves page, phone path through iCloud for Windows. Decisions and departures
   from the spec: `docs/DECISIONS.md`. Phone setup: `ios/PHONE_TO_WINDOWS.md`
 
+- Discourse layer + comments (same branch): `reel_discourse`, `reel_comments`,
+  `mirror waves compute --layer`, dashboard layer toggle and crosstab. See `docs/DECISIONS.md`
+
 ### Privacy rules added with waves
 - Never store a plaintext account handle: `reel_dom.account_hash` is a salted sha256
   (salt in `data/keys/account_salt`); scrub `@mentions` from any stored text
 - Mirror never reads from or writes to Zeitgeist/figuralism data
 - Raw phone video is deleted after successful processing (only then)
+- Comments are stored as text only: no commenter handles, avatars, or frames of the
+  comment list; a thumbnail that turns out to show the comment list is deleted
 
 ### Not yet built
 - Contrastive learning pipeline (Phase 2.5) — InfoNCE loss, needs multi-user data

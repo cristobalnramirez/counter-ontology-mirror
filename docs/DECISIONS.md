@@ -124,6 +124,49 @@ Browser `session_start` arrives in UTC. It is converted to local wall time for
 two sources sort and label together. The original UTC value stays in `sessions.metadata`
 and is what browser dedup matches on.
 
+## Discourse layer and comments (added Oct 3)
+
+Asked for after the MVP: catch the ideology of a reel when it lives in what is said or sung,
+and read the comments when they are opened.
+
+- **A second layer, not a heavier text weight.** CLIP's text encoder reads 77 tokens and
+  learned from image captions, so it truncates a monologue's thesis and cannot tell opposing
+  arguments on one topic apart. Discourse waves use a multilingual sentence model
+  (`paraphrase-multilingual-MiniLM-L12-v2`, 384-dim) over the full text, chunked at 60
+  words and averaged. Multilingual so a Spanish and an English version of one argument land
+  together. Stored in `reel_discourse`, one row per source.
+- **What a reel says = spoken + on-screen + caption**, equal weight. Comments are stored as
+  a fourth source but are not part of the reel's vector: they are the reply, not the message,
+  and mixing them in would split identical reels by whether the comments were opened.
+  The dashboard shows them beside each wave ("What came back").
+- **Song identity stays out of the vector.** A title says little about a song's meaning,
+  and lyrics are only present when Whisper transcribes them (it handles singing badly and
+  invents stock lines over music; those are filtered). Named sounds (browser audio labels,
+  opt-in Shazam IDs) are listed per wave instead.
+- **Wordless reels are kept** as the "no words" row (wave id -2) with its own dwell share.
+  Discourse shares are of every reel in the run, so that row reads as "how much of the
+  scroll carried no message in words".
+- **Runs share the wave tables.** `params.layer` is `visual` or `discourse`; runs stored
+  before this have no key and read as visual. No schema change to `wave_runs`.
+- **Word labels need lift.** A word must be 1.5x as common in a wave as overall to name it
+  (both layers), so words every reel shares stop appearing in every label.
+- **Comment sheet detection is two-stage.** Ingest runs a pixel test four times a second
+  (flat dark or light band low on the screen, not flat at the top) and records candidate
+  spans in `reel_comments`. Thumbnails and on-screen OCR avoid those spans. The `comments`
+  enrichment feature OCRs about one frame per second of sheet, keeps only frames where a
+  sheet header or input box is visible, and stops after two misses on a false candidate.
+- **Comments are text only.** Header lines (handle + time + badges), interface lines, and
+  @mentions are removed; one-word comments are dropped because a bare handle looks the same;
+  emoji-only comments are kept. Frames are never written to disk. If a scene cut landed
+  inside the comments, that fake reel's comments move to the reel before it, and its
+  thumbnail (a picture of the comment list) is deleted along with its image embedding.
+- **OCR reads English and Spanish** (`easyocr.Reader(["en", "es"])`, the Latin-script
+  model), for on-screen text and comments alike.
+- **Failure handling in the watcher.** Comment reading needs the video, so its failure keeps
+  the video like any other enrichment failure. Discourse embedding reads only the database,
+  so its failure is recorded in the session metadata and never keeps the video; rerun with
+  `mirror enrich discourse`.
+
 ## Known limitations (documented, not solved)
 
 - Adding a CLIP text vector to an image vector (text weight 0.5) mixes two modalities that
@@ -137,6 +180,12 @@ and is what browser dedup matches on.
 - Rewatches are not detectable from a single-pass phone recording.
 - Phone like counts come from OCR and are noisier than the browser's DOM counts.
 - Scene detection can split one reel or merge two; threshold tuning is a separate task.
+- Comment sheet thresholds and markers (`comment_sheet:` in `ui_zones.yaml`) are a first
+  guess, tested on synthetic recordings only. Calibrate on a real recording of Instagram and
+  TikTok with the comments open, in both dark and light mode.
+- The discourse model could not be downloaded in the build environment; every test fakes
+  it. The first real run downloads it (~470 MB) and is the first time it runs for real.
+- MirrorGlass does not capture comments; the browser path contributes captions only.
 
 ## Fixed along the way
 

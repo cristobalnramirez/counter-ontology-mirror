@@ -44,12 +44,15 @@ Nothing here needs a Mac.
 1. Turn on your scrolling Focus.
 2. Control Center → **Screen Recording** → wait for the countdown → open Instagram.
 3. Scroll. Keep Instagram's sound on (the transcript and audio mood need it). Leave the
-   microphone off.
+   microphone off. Open the comments whenever you would anyway: Mirror reads them as text
+   (never who wrote them) and attaches them to that reel. Scrolling through the comment
+   list gives it more to read.
 4. Stop the recording (tap the red indicator at the top of the screen → Stop).
 5. Run **Send to Mirror** (Shortcut 2). It copies the recording to the inbox and deletes it
    from Photos.
 
-On the laptop the watcher then ingests, enriches, embeds the text, and deletes the video.
+On the laptop the watcher then ingests, enriches (including reading any comments you
+opened), embeds the text for both layers, and deletes the video.
 It prints one line when the video is gone. If anything in enrichment failed, it keeps the
 video in the `archive` folder next to the inbox and says why.
 
@@ -60,8 +63,10 @@ mirror waves compute -p me
 mirror dashboard
 ```
 
-The Waves page shows phone sessions labeled `phone` next to MirrorGlass sessions labeled
-`browser`, clustered into the same waves. The phone app and the laptop browser probably run
+`compute` builds both layers: visual waves (what reels look like) and discourse waves
+(what they say: speech, on-screen text, captions). The Waves page switches between them,
+and its "Look × message" table shows where they part. Phone sessions are labeled `phone`
+next to MirrorGlass sessions labeled `browser`, clustered into the same waves. The phone app and the laptop browser probably run
 different recommendation logic for the same account, so use the source filter to compare.
 
 ## Photos keeps deleted videos for 30 days

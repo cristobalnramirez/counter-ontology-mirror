@@ -361,6 +361,39 @@ CREATE TABLE IF NOT EXISTS waves (
     centroid TEXT,                    -- JSON array
     PRIMARY KEY (run_id, wave_id)
 );
+
+-- Comments read off an open comment sheet (phone path). Text only: commenter
+-- handles, avatars, and sheet frames are never stored.
+CREATE TABLE IF NOT EXISTS reel_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL UNIQUE REFERENCES reels(id) ON DELETE CASCADE,
+    sheet_spans TEXT,                 -- JSON [[start_sec, end_sec], ...] candidate sheet time
+    sheet_seconds REAL,               -- seconds with the sheet open (candidate, then confirmed)
+    thumb_in_sheet INTEGER DEFAULT 0, -- the reel's thumbnail had to come from a sheet frame
+    confirmed INTEGER,                -- NULL unchecked, 0 no sheet found, 1 sheet confirmed by OCR
+    sheet_only INTEGER DEFAULT 0,     -- this "reel" was a scene cut inside the comments
+    comments TEXT,                    -- JSON array of comment strings (handles scrubbed)
+    comments_seen INTEGER DEFAULT 0,
+    frames_read INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reel_comments_reel ON reel_comments(reel_id);
+
+-- Discourse layer: what a reel says, embedded with a multilingual sentence model
+-- over the full text (chunked, so long monologues are not cut off).
+CREATE TABLE IF NOT EXISTS reel_discourse (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reel_id INTEGER NOT NULL REFERENCES reels(id) ON DELETE CASCADE,
+    text_source TEXT NOT NULL,        -- 'spoken' | 'onscreen' | 'caption' | 'comments'
+    text TEXT NOT NULL,
+    word_count INTEGER,
+    model TEXT,
+    embedding TEXT,                   -- JSON array (384-dim)
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(reel_id, text_source)
+);
+CREATE INDEX IF NOT EXISTS idx_reel_discourse_reel ON reel_discourse(reel_id);
 """
 
 
@@ -609,6 +642,13 @@ def get_audit_summary(conn: sqlite3.Connection) -> dict:
                JOIN sessions s ON r.session_id = s.id
                WHERE s.participant_id = ?""", (pid,)
         ).fetchone()[0]
+        for key, table in (("comments", "reel_comments"), ("discourse", "reel_discourse")):
+            p[key] = conn.execute(
+                f"""SELECT COUNT(*) FROM {table} x
+                    JOIN reels r ON x.reel_id = r.id
+                    JOIN sessions s ON r.session_id = s.id
+                    WHERE s.participant_id = ?""", (pid,)
+            ).fetchone()[0]
         p["wave_runs"] = conn.execute(
             "SELECT COUNT(*) FROM wave_runs WHERE participant_id = ?", (pid,)
         ).fetchone()[0]
@@ -632,6 +672,8 @@ def get_audit_summary(conn: sqlite3.Connection) -> dict:
     summary["total_audio_mood"] = conn.execute("SELECT COUNT(*) FROM reel_audio_mood").fetchone()[0]
     summary["total_dom"] = conn.execute("SELECT COUNT(*) FROM reel_dom").fetchone()[0]
     summary["total_text_clip"] = conn.execute("SELECT COUNT(*) FROM reel_text_clip").fetchone()[0]
+    summary["total_comments"] = conn.execute("SELECT COUNT(*) FROM reel_comments").fetchone()[0]
+    summary["total_discourse"] = conn.execute("SELECT COUNT(*) FROM reel_discourse").fetchone()[0]
     summary["total_wave_runs"] = conn.execute("SELECT COUNT(*) FROM wave_runs").fetchone()[0]
     summary["total_waves"] = conn.execute("SELECT COUNT(*) FROM waves").fetchone()[0]
 
@@ -1442,10 +1484,16 @@ def add_wave_run(conn: sqlite3.Connection, participant_id: str, params: dict,
 
 
 def add_reel_waves(conn: sqlite3.Connection, run_id: int, rows: list[tuple]):
-    """Bulk insert (reel_id, wave_id, x, y) assignments for a run."""
+    """Bulk insert (reel_id, wave_id, x, y) assignments for a run.
+
+    x/y may be None for reels that are part of the run but not of the map
+    (the discourse layer's "no words" row).
+    """
+    def _f(v):
+        return None if v is None else float(v)
     conn.executemany(
         "INSERT INTO reel_waves (run_id, reel_id, wave_id, x, y) VALUES (?, ?, ?, ?, ?)",
-        [(run_id, int(r), int(w), float(x), float(y)) for r, w, x, y in rows],
+        [(run_id, int(r), int(w), _f(x), _f(y)) for r, w, x, y in rows],
     )
 
 
@@ -1481,18 +1529,25 @@ def get_wave_run(conn: sqlite3.Connection, run_id: int) -> dict | None:
         return None
     d = dict(row)
     d["params"] = json.loads(d["params"]) if d.get("params") else {}
+    d["layer"] = run_layer(d)
     return d
 
 
-def get_latest_wave_run(conn: sqlite3.Connection, participant_id: str) -> dict | None:
-    row = conn.execute(
-        "SELECT id FROM wave_runs WHERE participant_id = ? ORDER BY id DESC LIMIT 1",
-        (participant_id,),
-    ).fetchone()
-    return get_wave_run(conn, row["id"]) if row else None
+def run_layer(run: dict) -> str:
+    """'visual' or 'discourse'. Runs from before the discourse layer have no layer key."""
+    return (run.get("params") or {}).get("layer", "visual")
 
 
-def get_participant_wave_runs(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+def get_latest_wave_run(conn: sqlite3.Connection, participant_id: str,
+                        layer: str | None = "visual") -> dict | None:
+    """Latest run of one layer (None = any layer)."""
+    runs = get_participant_wave_runs(conn, participant_id, layer=layer)
+    return runs[0] if runs else None
+
+
+def get_participant_wave_runs(conn: sqlite3.Connection, participant_id: str,
+                              layer: str | None = None) -> list[dict]:
+    """A participant's runs, newest first, optionally only one layer."""
     rows = conn.execute(
         "SELECT * FROM wave_runs WHERE participant_id = ? ORDER BY id DESC",
         (participant_id,),
@@ -1501,7 +1556,9 @@ def get_participant_wave_runs(conn: sqlite3.Connection, participant_id: str) -> 
     for r in rows:
         d = dict(r)
         d["params"] = json.loads(d["params"]) if d.get("params") else {}
-        out.append(d)
+        d["layer"] = run_layer(d)
+        if layer is None or d["layer"] == layer:
+            out.append(d)
     return out
 
 
@@ -1514,15 +1571,27 @@ def get_run_waves(conn: sqlite3.Connection, run_id: int) -> list[dict]:
     return [_wave_row(r) for r in rows]
 
 
-def get_run_reel_waves(conn: sqlite3.Connection, run_id: int) -> list[dict]:
-    """Every reel in a run with its wave, scroll position, dwell, and session."""
+def get_run_reel_waves(conn: sqlite3.Connection, run_id: int,
+                       text_layer: str = "visual") -> list[dict]:
+    """Every reel in a run with its wave, scroll position, dwell, and session.
+
+    text_layer picks the hover text: "visual" the CLIP text rows (caption first),
+    "discourse" the discourse rows (spoken first, never comments).
+    """
+    if text_layer == "discourse":
+        text_sql = """(SELECT text FROM reel_discourse d WHERE d.reel_id = r.id
+                       AND d.text_source != 'comments'
+                       ORDER BY CASE d.text_source WHEN 'spoken' THEN 0
+                                WHEN 'caption' THEN 1 ELSE 2 END LIMIT 1)"""
+    else:
+        text_sql = """(SELECT text FROM reel_text_clip t WHERE t.reel_id = r.id
+                       ORDER BY CASE t.text_source WHEN 'caption' THEN 0
+                                WHEN 'ocr' THEN 1 ELSE 2 END LIMIT 1)"""
     rows = conn.execute(
-        """SELECT rw.reel_id, rw.wave_id, rw.x, rw.y,
+        f"""SELECT rw.reel_id, rw.wave_id, rw.x, rw.y,
                   r.reel_index, r.duration_viewed_sec, r.thumbnail_path, r.session_id,
                   s.session_date, s.source,
-                  (SELECT text FROM reel_text_clip t WHERE t.reel_id = r.id
-                   ORDER BY CASE t.text_source WHEN 'caption' THEN 0
-                            WHEN 'ocr' THEN 1 ELSE 2 END LIMIT 1) AS text
+                  {text_sql} AS text
            FROM reel_waves rw
            JOIN reels r ON rw.reel_id = r.id
            JOIN sessions s ON r.session_id = s.id
@@ -1542,6 +1611,133 @@ def set_wave_human_label(conn: sqlite3.Connection, run_id: int, wave_id: int,
     return cursor.rowcount > 0
 
 
+# --- Comments (phone path, read off the comment sheet) ---
+
+_COMMENT_FIELDS = ("sheet_spans", "sheet_seconds", "thumb_in_sheet", "confirmed",
+                   "sheet_only", "comments", "comments_seen", "frames_read")
+
+
+def _comments_row(row) -> dict:
+    d = dict(row)
+    for key in ("sheet_spans", "comments"):
+        d[key] = json.loads(d[key]) if d.get(key) else ([] if key == "comments" else [])
+    return d
+
+
+def add_reel_comments(conn: sqlite3.Connection, reel_id: int, **data) -> int:
+    """Create or update a reel's comment row; only the fields passed change.
+
+    Fields: sheet_spans (list), sheet_seconds, thumb_in_sheet, confirmed, sheet_only,
+    comments (list of str), comments_seen, frames_read.
+    """
+    unknown = set(data) - set(_COMMENT_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown reel_comments fields: {sorted(unknown)}")
+    values = {}
+    for key, val in data.items():
+        if key in ("sheet_spans", "comments") and val is not None:
+            val = json.dumps(val, ensure_ascii=False)
+        elif key in ("thumb_in_sheet", "confirmed", "sheet_only") and val is not None:
+            val = int(bool(val))
+        values[key] = val
+    existing = conn.execute("SELECT id FROM reel_comments WHERE reel_id = ?", (reel_id,)).fetchone()
+    if existing:
+        if values:
+            sets = ", ".join(f"{k} = ?" for k in values)
+            conn.execute(f"UPDATE reel_comments SET {sets}, updated_at = datetime('now') WHERE reel_id = ?",
+                         (*values.values(), reel_id))
+        return existing["id"]
+    cols = ["reel_id", *values]
+    cursor = conn.execute(
+        f"INSERT INTO reel_comments ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+        (reel_id, *values.values()),
+    )
+    return cursor.lastrowid
+
+
+def get_reel_comments(conn: sqlite3.Connection, reel_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM reel_comments WHERE reel_id = ?", (reel_id,)).fetchone()
+    return _comments_row(row) if row else None
+
+
+def get_session_comments(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    rows = conn.execute(
+        """SELECT c.*, r.reel_index, r.session_id
+           FROM reel_comments c JOIN reels r ON c.reel_id = r.id
+           WHERE r.session_id = ? ORDER BY r.reel_index""",
+        (session_id,),
+    ).fetchall()
+    return [_comments_row(r) for r in rows]
+
+
+def get_participant_comments(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    rows = conn.execute(
+        """SELECT c.*, r.reel_index, r.session_id
+           FROM reel_comments c JOIN reels r ON c.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ? ORDER BY s.session_date, r.reel_index""",
+        (participant_id,),
+    ).fetchall()
+    return [_comments_row(r) for r in rows]
+
+
+# --- Discourse layer ---
+
+def _discourse_row(row) -> dict:
+    d = dict(row)
+    if d.get("embedding"):
+        d["embedding"] = json.loads(d["embedding"])
+    return d
+
+
+def add_reel_discourse(conn: sqlite3.Connection, reel_id: int, text_source: str, text: str,
+                       embedding: list = None, model: str = None, word_count: int = None) -> int:
+    """Store (or replace) one text source of a reel's discourse."""
+    cursor = conn.execute(
+        """INSERT OR REPLACE INTO reel_discourse
+           (reel_id, text_source, text, word_count, model, embedding)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (reel_id, text_source, text,
+         word_count if word_count is not None else len(text.split()),
+         model,
+         json.dumps([round(float(x), 6) for x in embedding]) if embedding is not None else None),
+    )
+    return cursor.lastrowid
+
+
+def delete_reel_discourse(conn: sqlite3.Connection, reel_id: int, text_source: str):
+    conn.execute("DELETE FROM reel_discourse WHERE reel_id = ? AND text_source = ?",
+                 (reel_id, text_source))
+
+
+def get_reel_discourse(conn: sqlite3.Connection, reel_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM reel_discourse WHERE reel_id = ? ORDER BY text_source", (reel_id,)
+    ).fetchall()
+    return [_discourse_row(r) for r in rows]
+
+
+def get_session_discourse(conn: sqlite3.Connection, session_id: int) -> list[dict]:
+    rows = conn.execute(
+        """SELECT d.*, r.reel_index, r.session_id
+           FROM reel_discourse d JOIN reels r ON d.reel_id = r.id
+           WHERE r.session_id = ? ORDER BY r.reel_index, d.text_source""",
+        (session_id,),
+    ).fetchall()
+    return [_discourse_row(r) for r in rows]
+
+
+def get_participant_discourse(conn: sqlite3.Connection, participant_id: str) -> list[dict]:
+    rows = conn.execute(
+        """SELECT d.*, r.reel_index, r.session_id
+           FROM reel_discourse d JOIN reels r ON d.reel_id = r.id
+           JOIN sessions s ON r.session_id = s.id
+           WHERE s.participant_id = ? ORDER BY s.session_date, r.reel_index, d.text_source""",
+        (participant_id,),
+    ).fetchall()
+    return [_discourse_row(r) for r in rows]
+
+
 def wipe_participant(conn: sqlite3.Connection, participant_id: str):
     """Delete ALL data for a participant. No confirmation. Respect autonomy."""
     conn.execute("DELETE FROM participants WHERE id = ?", (participant_id,))
@@ -1551,6 +1747,7 @@ def wipe_all(conn: sqlite3.Connection):
     """Nuclear option. Delete everything."""
     for table in ["annotation_corrections", "reel_annotations", "reel_audio_mood", "reel_aesthetics", "reel_ads", "reel_engagement", "reel_audio", "reel_ocr", "reel_transcripts",
                   "reel_waves", "waves", "wave_runs",
+                  "reel_discourse", "reel_comments",
                   "reel_text_clip", "reel_dom",
                   "corrections", "tags", "reels",
                   "sessions", "import_items", "imports", "profiles", "participants"]:

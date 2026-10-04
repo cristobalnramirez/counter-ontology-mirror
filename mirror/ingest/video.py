@@ -18,7 +18,7 @@ from tqdm import tqdm
 
 from mirror.db.models import (
     get_connection, add_participant, add_session, add_reel,
-    update_session_reel_count,
+    update_session_reel_count, add_reel_comments,
 )
 
 console = Console()
@@ -26,6 +26,15 @@ console = Console()
 
 def detect_scene_changes(video_path: str, threshold: float = 30.0,
                          min_scene_duration: float = 0.5) -> list[dict]:
+    """Scene boundaries only (see detect_scenes for the comment-sheet samples)."""
+    scenes, _samples, _fps = detect_scenes(video_path, threshold, min_scene_duration,
+                                           sheet_cfg=None)
+    return scenes
+
+
+def detect_scenes(video_path: str, threshold: float = 30.0,
+                  min_scene_duration: float = 0.5,
+                  sheet_cfg: dict | None = None) -> tuple[list[dict], list[tuple[float, bool]], float]:
     """Detect scene boundaries in a video using frame differencing.
 
     A "scene change" in a Reels recording = user swiped to a new reel.
@@ -37,18 +46,26 @@ def detect_scene_changes(video_path: str, threshold: float = 30.0,
                    Higher = less sensitive. 30.0 works well for reel swipes.
         min_scene_duration: Minimum scene duration in seconds to avoid false positives.
 
+    In the same pass, when sheet_cfg is given, a cheap pixel test runs
+    sheet_cfg["sample_hz"] times a second to flag frames where the comment sheet
+    may be open (mirror/ingest/comment_sheet.py).
+
     Returns:
-        List of scene dicts with start_frame, end_frame, start_sec, end_sec, duration_sec.
+        (scenes, sheet_samples, fps). scenes: dicts with start_frame, end_frame,
+        start_sec, end_sec, duration_sec. sheet_samples: [(time_sec, candidate)].
     """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise ValueError(f"Could not open video: {video_path}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     min_scene_frames = int(min_scene_duration * fps)
+    sheet_every = max(1, int(round(fps / sheet_cfg["sample_hz"]))) if sheet_cfg else 0
+    if sheet_cfg:
+        from mirror.ingest.comment_sheet import is_sheet_candidate
 
     scenes = []
+    sheet_samples = []
     prev_frame = None
     scene_start = 0
     frame_idx = 0
@@ -59,8 +76,10 @@ def detect_scene_changes(video_path: str, threshold: float = 30.0,
             break
 
         # Convert to grayscale for comparison
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.resize(gray, (160, 90))  # Downsample for speed
+        full_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if sheet_every and frame_idx % sheet_every == 0:
+            sheet_samples.append((frame_idx / fps, is_sheet_candidate(full_gray, sheet_cfg)))
+        gray = cv2.resize(full_gray, (160, 90))  # Downsample for speed
 
         if prev_frame is not None:
             diff = cv2.absdiff(prev_frame, gray)
@@ -90,19 +109,26 @@ def detect_scene_changes(video_path: str, threshold: float = 30.0,
         })
 
     cap.release()
-    return scenes
+    return scenes, sheet_samples, fps
 
 
-def extract_representative_frame(video_path: str, scene: dict) -> np.ndarray:
-    """Extract a representative frame from the middle of a scene."""
+def extract_representative_frame(video_path: str, scene: dict,
+                                 at_sec: float | None = None, fps: float | None = None) -> np.ndarray:
+    """Extract a representative frame: the middle of the scene, or at_sec when given
+    (ingest passes a time that avoids an open comment sheet)."""
     cap = cv2.VideoCapture(str(video_path))
-    mid_frame = (scene["start_frame"] + scene["end_frame"]) // 2
-    cap.set(cv2.CAP_PROP_POS_FRAMES, mid_frame)
+    if at_sec is not None:
+        fps = fps or cap.get(cv2.CAP_PROP_FPS) or 30.0
+        target = int(round(at_sec * fps))
+        target = min(max(target, scene["start_frame"]), scene["end_frame"])
+    else:
+        target = (scene["start_frame"] + scene["end_frame"]) // 2
+    cap.set(cv2.CAP_PROP_POS_FRAMES, target)
     ret, frame = cap.read()
     cap.release()
 
     if not ret:
-        raise ValueError(f"Could not read frame {mid_frame} from {video_path}")
+        raise ValueError(f"Could not read frame {target} from {video_path}")
     return frame
 
 
@@ -205,8 +231,16 @@ def ingest_video(
 
     # Step 1: Detect scene changes (reel boundaries)
     console.print("[dim]Detecting reel boundaries...[/dim]")
-    scenes = detect_scene_changes(str(video_path), threshold=scene_threshold)
+    from mirror.enrich.ui_zones import load_comment_sheet_config
+    from mirror.ingest.comment_sheet import spans_from_samples, clip_spans, clear_time, covered_seconds
+    sheet_cfg = load_comment_sheet_config()
+    scenes, sheet_samples, fps = detect_scenes(str(video_path), threshold=scene_threshold,
+                                               sheet_cfg=sheet_cfg)
+    sheet_spans = spans_from_samples(sheet_samples, sheet_cfg)
     console.print(f"  Found [bold]{len(scenes)}[/bold] reels\n")
+    if sheet_spans:
+        console.print(f"  [dim]Comment sheet possibly open in {len(sheet_spans)} stretch(es), "
+                      f"{covered_seconds(sheet_spans):.0f}s total[/dim]")
 
     if not scenes:
         console.print("[yellow]No scenes detected. Try lowering --threshold.[/yellow]")
@@ -244,8 +278,12 @@ def ingest_video(
             task = progress.add_task("Processing reels", total=len(scenes))
 
             for i, scene in enumerate(scenes):
-                # Extract representative frame
-                frame = extract_representative_frame(str(video_path), scene)
+                # Representative frame, kept off the comment sheet: a thumbnail of
+                # the comment list would carry strangers' handles and avatars.
+                spans = clip_spans(sheet_spans, scene["start_sec"], scene["end_sec"])
+                rep_sec, rep_clear = clear_time(scene["start_sec"], scene["end_sec"], spans)
+                frame = extract_representative_frame(str(video_path), scene,
+                                                     at_sec=rep_sec, fps=fps)
 
                 # Classify with CLIP
                 classification = classify_scene(frame, generate_embedding=generate_embeddings)
@@ -274,12 +312,13 @@ def ingest_video(
                     "scene": {
                         "start_sec": round(scene["start_sec"], 2),
                         "end_sec": round(scene["end_sec"], 2),
+                        "comment_spans": spans,
                     },
                 }
                 reels_data.append(reel_data)
 
                 # Store in database
-                add_reel(
+                reel_id = add_reel(
                     conn, session_id,
                     reel_index=i,
                     duration_viewed_sec=scene["duration_sec"],
@@ -291,6 +330,10 @@ def ingest_video(
                     raw_tags=classification["tags"],
                     timestamp=datetime.now().isoformat(),
                 )
+                if spans:
+                    add_reel_comments(conn, reel_id, sheet_spans=spans,
+                                      sheet_seconds=covered_seconds(spans),
+                                      thumb_in_sheet=not rep_clear)
 
                 del frame  # Free memory
                 progress.advance(task)

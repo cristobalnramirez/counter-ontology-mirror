@@ -505,6 +505,16 @@ def ingest_browser_session(path: Path, participant_id: str,
 
             update_session_reel_count(conn, session_id)
 
+    # Discourse layer: captions, embedded over their full length (multilingual)
+    discourse = 0
+    if generate_embeddings and stats["captions"]:
+        try:
+            from mirror.enrich.discourse import embed_discourse_session
+            discourse = sum(embed_discourse_session(session_id, db_path=db_path).values())
+        except Exception as e:
+            console.print(f"  [yellow]Discourse embedding failed ({e}). Rerun later: "
+                          f"mirror enrich discourse --session {session_id}[/yellow]")
+
     result = {
         "skipped": False,
         "session_id": session_id,
@@ -514,6 +524,7 @@ def ingest_browser_session(path: Path, participant_id: str,
         "screenshots": stats["screenshots"],
         "screenshot_failures": stats["screenshot_failures"],
         "captions": stats["captions"],
+        "discourse": discourse,
         "sponsored": stats["sponsored"],
         "mean_dwell_sec": round(avg_dwell, 2),
         "merged_duplicates": merged,
@@ -539,5 +550,5 @@ def _print_summary(result: dict, participant_id: str):
         console.print("[yellow]No screenshots: these reels cannot join visual waves.[/yellow]")
     console.print(
         f"[dim]Next: [bold]mirror waves compute -p {participant_id}[/bold] "
-        f"to cluster reels into visual waves.[/dim]"
+        f"to cluster reels into visual and discourse waves.[/dim]"
     )

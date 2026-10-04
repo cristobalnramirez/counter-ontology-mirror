@@ -145,6 +145,48 @@ def _default_ad_detection_regions() -> dict:
     }
 
 
+DEFAULT_COMMENT_SHEET = {
+    "sample_hz": 4,
+    "panel_rows_pct": [58, 90],
+    "upper_rows_pct": [6, 34],
+    "min_uniform": 0.62,
+    "max_uniform": 0.985,
+    "level_tolerance": 14,
+    "dark_max": 70,
+    "light_min": 200,
+    "max_upper_uniform": 0.6,
+    "min_span_sec": 0.75,
+    "max_gap_sec": 0.6,
+    "ocr_interval_sec": 1.0,
+    "ocr_frames_per_reel": 8,
+    "ocr_probe_frames": 2,
+    "sheet_only_share": 0.9,
+    "markers": ["comments", "add a comment", "add comment"],
+    "ui_lines": [r"^reply$", r"^see translation$"],
+    "time_tokens": [r"\d+\s*[smhdwy]", r"ago|hace|author|creator"],
+}
+
+
+def load_comment_sheet_config(config_path: Path = None) -> dict:
+    """Comment sheet detection settings (`comment_sheet:` in ui_zones.yaml).
+
+    Keys missing from the YAML fall back to DEFAULT_COMMENT_SHEET, so a partial
+    block only overrides what it names.
+    """
+    config_path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
+    cfg = dict(DEFAULT_COMMENT_SHEET)
+    try:
+        import yaml
+    except ImportError:
+        return cfg
+    if not config_path.exists():
+        return cfg
+    with open(config_path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    cfg.update(data.get("comment_sheet") or {})
+    return cfg
+
+
 def draw_zones_debug(frame: np.ndarray, zones: list[dict] = None,
                      output_path: Path = None) -> np.ndarray:
     """Draw exclusion zones on a frame for visual debugging.

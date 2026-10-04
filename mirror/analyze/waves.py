@@ -72,9 +72,12 @@ def tokenize(text: str) -> set[str]:
     return terms
 
 
-def contrast_terms(wave_docs: list[set[str]], all_docs: list[set[str]], k: int = 3) -> list[str]:
+def contrast_terms(wave_docs: list[set[str]], all_docs: list[set[str]], k: int = 3,
+                   min_lift: float = 1.5) -> list[str]:
     """Top-k terms by frequency contrast: share of the wave's reels that use a term,
-    weighted by how much more often it appears in the wave than across all reels."""
+    weighted by how much more often it appears in the wave than across all reels.
+    A term must be at least min_lift times as common in the wave as overall, so
+    words every reel shares never name a wave."""
     if not wave_docs or not all_docs:
         return []
     n_wave, n_all = len(wave_docs), len(all_docs)
@@ -87,7 +90,7 @@ def contrast_terms(wave_docs: list[set[str]], all_docs: list[set[str]], k: int =
             continue
         p_wave = c / n_wave
         p_all = (all_df[term] + 1) / (n_all + 2)
-        if p_wave <= p_all:
+        if p_wave < min_lift * p_all:
             continue
         scored.append((p_wave * math.log(p_wave / p_all), c, term))
     scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
@@ -159,6 +162,65 @@ def demote_outliers(fused: np.ndarray, labels: np.ndarray, min_cluster_size: int
     return labels
 
 
+def chronological_session_ids(reels: list[dict], sessions: dict[int, dict]) -> list[int]:
+    """Session ids that appear among the reels, oldest first."""
+    return sorted({r["session_id"] for r in reels},
+                  key=lambda sid: (sessions.get(sid, {}).get("session_date") or "", sid))
+
+
+def summarize_waves(reels: list[dict], labels: np.ndarray, vectors: np.ndarray,
+                    dwell: np.ndarray, total_dwell: float, n_total: int,
+                    sessions: dict[int, dict], session_order: list[int], label_for,
+                    unclustered_label: str = UNCLUSTERED_LABEL) -> list[dict]:
+    """One summary dict per wave id in labels (noise as the unclustered row).
+
+    Shares are relative to total_dwell and n_total, which may cover more reels than
+    are clustered here (the discourse layer counts its "no words" reels in both).
+    label_for(wave_id, member_indices) names a real wave.
+    """
+    waves = []
+    for wave_id in sorted(set(labels.tolist()), key=lambda w: (w == -1, w)):
+        idx = np.where(labels == wave_id)[0]
+        members = [reels[i] for i in idx]
+
+        counts = Counter(m["session_id"] for m in members)
+        per_session = {str(sid): int(counts.get(sid, 0)) for sid in session_order}
+        present = [sid for sid in session_order if counts.get(sid)]
+        first_seen = sessions.get(present[0], {}).get("session_date") if present else None
+        last_seen = sessions.get(present[-1], {}).get("session_date") if present else None
+
+        centroid = _normalize(vectors[idx].mean(axis=0))
+        sims = vectors[idx] @ centroid
+        reps = [members[j]["id"] for j in np.argsort(-sims)[:MAX_REPRESENTATIVES]]
+
+        waves.append({
+            "wave_id": int(wave_id),
+            "auto_label": unclustered_label if wave_id == -1 else label_for(int(wave_id), idx),
+            "reel_count": len(idx),
+            "session_count": len(present),
+            "first_seen": first_seen,
+            "last_seen": last_seen,
+            "per_session_counts": per_session,
+            "dwell_share": float(dwell[idx].sum() / total_dwell) if total_dwell > 0 else 0.0,
+            "reel_share": len(idx) / n_total if n_total else 0.0,
+            "representative_reel_ids": reps,
+            "centroid": centroid.tolist(),
+        })
+    return waves
+
+
+def store_wave_run(participant_id: str, params: dict, n_reels: int, n_waves: int,
+                   noise_count: int, assignments: list[tuple], waves: list[dict],
+                   db_path=None) -> int:
+    """Write a run, its reel assignments (reel_id, wave_id, x, y), and its waves."""
+    with get_connection(db_path) as conn:
+        run_id = add_wave_run(conn, participant_id, params, n_reels, n_waves, noise_count)
+        add_reel_waves(conn, run_id, assignments)
+        for w in waves:
+            add_wave(conn, run_id, **w)
+    return run_id
+
+
 def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
                          text_weight: float = 0.5, db_path=None) -> dict:
     """Cluster every embedded reel of a participant into visual waves and store the run.
@@ -178,8 +240,8 @@ def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
                 text_rows.setdefault(row["reel_id"], {})[row["text_source"]] = row["embedding"]
 
     n = len(reels)
-    params = {"min_cluster_size": min_cluster_size, "text_weight": text_weight,
-              "cluster_dims": 10, "outlier_mad_k": 5.0}
+    params = {"layer": "visual", "min_cluster_size": min_cluster_size,
+              "text_weight": text_weight, "cluster_dims": 10, "outlier_mad_k": 5.0}
     if n == 0:
         console.print(
             f"[yellow]No reels with image embeddings for '{participant_id}'. "
@@ -206,62 +268,23 @@ def compute_visual_waves(participant_id: str, min_cluster_size: int = 5,
 
     docs = [set().union(*[tokenize(t) for t in texts.get(r["id"], [])]) for r in reels]
     dwell = np.array([max(0.0, r.get("duration_viewed_sec") or 0.0) for r in reels])
-    total_dwell = float(dwell.sum())
+    order = chronological_session_ids(reels, sessions)
 
-    # Chronological order of the sessions that appear in this run
-    run_session_ids = sorted(
-        {r["session_id"] for r in reels},
-        key=lambda sid: (sessions.get(sid, {}).get("session_date") or "", sid),
-    )
+    def label_for(wave_id, idx):
+        image_centroid = _normalize(image[idx].mean(axis=0))
+        return auto_label(image_centroid, [docs[i] for i in idx], docs)
 
-    waves = []
-    for wave_id in sorted(set(labels.tolist()), key=lambda w: (w == -1, w)):
-        idx = np.where(labels == wave_id)[0]
-        members = [reels[i] for i in idx]
-
-        counts = Counter(m["session_id"] for m in members)
-        per_session = {str(sid): int(counts.get(sid, 0)) for sid in run_session_ids}
-        present = [sid for sid in run_session_ids if counts.get(sid)]
-        first_seen = sessions.get(present[0], {}).get("session_date") if present else None
-        last_seen = sessions.get(present[-1], {}).get("session_date") if present else None
-
-        centroid = _normalize(fused[idx].mean(axis=0))
-        sims = fused[idx] @ centroid
-        reps = [members[j]["id"] for j in np.argsort(-sims)[:MAX_REPRESENTATIVES]]
-
-        if wave_id == -1:
-            label = UNCLUSTERED_LABEL
-        else:
-            image_centroid = _normalize(image[idx].mean(axis=0))
-            label = auto_label(image_centroid, [docs[i] for i in idx], docs)
-
-        waves.append({
-            "wave_id": int(wave_id),
-            "auto_label": label,
-            "reel_count": len(idx),
-            "session_count": len(present),
-            "first_seen": first_seen,
-            "last_seen": last_seen,
-            "per_session_counts": per_session,
-            "dwell_share": float(dwell[idx].sum() / total_dwell) if total_dwell > 0 else 0.0,
-            "reel_share": len(idx) / n,
-            "representative_reel_ids": reps,
-            "centroid": centroid.tolist(),
-        })
-
+    waves = summarize_waves(reels, labels, fused, dwell, float(dwell.sum()), n,
+                            sessions, order, label_for)
     noise_count = int((labels == -1).sum())
     n_waves = len(set(labels.tolist()) - {-1})
-
-    with get_connection(db_path) as conn:
-        run_id = add_wave_run(conn, participant_id, params, n, n_waves, noise_count)
-        add_reel_waves(conn, run_id, [
-            (reels[i]["id"], labels[i], coords[i][0], coords[i][1]) for i in range(n)
-        ])
-        for w in waves:
-            add_wave(conn, run_id, **w)
+    run_id = store_wave_run(participant_id, params, n, n_waves, noise_count,
+                            [(reels[i]["id"], labels[i], coords[i][0], coords[i][1])
+                             for i in range(n)],
+                            waves, db_path)
 
     console.print(
-        f"[bold green]Mirror[/bold green] Wave run {run_id}: {n} reels, "
+        f"[bold green]Mirror[/bold green] Visual wave run {run_id}: {n} reels, "
         f"{n_waves} waves, {noise_count} unclustered."
     )
     console.print(f"[dim]See them: mirror waves list -p {participant_id} | mirror dashboard[/dim]")

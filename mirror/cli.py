@@ -857,7 +857,7 @@ def enrich():
 @click.option("--participant", "-p", default=None, help="Enrich all sessions for participant")
 @click.option("--all", "all_sessions", is_flag=True, help="Enrich all sessions")
 @click.option("--features", "-f", default="all",
-              help="Comma-separated features: transcribe,ocr,audio_id,engagement,ads,aesthetics,audio_mood or 'all'")
+              help="Comma-separated features: transcribe,ocr,comments,audio_id,engagement,ads,aesthetics,audio_mood or 'all'")
 @click.option("--platform", type=click.Choice(["instagram", "tiktok", "youtube_shorts"]),
               default="instagram", help="Social media platform")
 @click.option("--force", is_flag=True, help="Re-process even if data exists")
@@ -918,7 +918,9 @@ def enrich_status():
     table.add_column("Session", style="cyan")
     table.add_column("Date")
     table.add_column("Reels", justify="right")
-    for feat in ["transcribe", "ocr", "audio_id", "engagement", "ads", "aesthetics", "audio_mood"]:
+    status_features = ["transcribe", "ocr", "comments", "audio_id", "engagement", "ads",
+                       "aesthetics", "audio_mood"]
+    for feat in status_features:
         table.add_column(feat, justify="center")
 
     for row in status_rows:
@@ -927,7 +929,7 @@ def enrich_status():
             row["date"],
             str(row["reels"]),
         ]
-        for feat in ["transcribe", "ocr", "audio_id", "engagement", "ads", "aesthetics", "audio_mood"]:
+        for feat in status_features:
             if row.get(feat):
                 cells.append("[green]✓[/green]")
             else:
@@ -966,6 +968,59 @@ def enrich_text_clip(session, participant, all_sessions, force):
         console.print("[yellow]Specify --session, --participant, or --all[/yellow]")
         return
     console.print("[dim]Next: mirror waves compute -p <participant>[/dim]")
+
+
+@enrich.command("comments")
+@click.option("--session", "-s", type=int, default=None, help="Session ID")
+@click.option("--participant", "-p", default=None, help="All sessions for a participant")
+@click.option("--all", "all_sessions", is_flag=True, help="All sessions for all participants")
+@click.option("--force", is_flag=True, help="Re-read comments already read")
+def enrich_comments(session, participant, all_sessions, force):
+    """Read comments off the comment sheet (phone recordings), as text only.
+
+    \b
+    Needs the original recording and easyocr. Commenter handles, avatars, and
+    frames of the comment list are never stored.
+    """
+    from mirror.enrich.comments import read_comments_session, read_comments_all_sessions
+
+    if session:
+        st = read_comments_session(session, force=force)
+        console.print(f"Session {session}: {st.get('confirmed', 0)} sheet(s), "
+                      f"{st.get('comments', 0)} comments.")
+    elif participant or all_sessions:
+        tot = read_comments_all_sessions(participant if not all_sessions else None, force=force)
+        console.print(f"{tot['sessions']} sessions: {tot['confirmed']} sheet(s), "
+                      f"{tot['comments']} comments.")
+    else:
+        console.print("[yellow]Specify --session, --participant, or --all[/yellow]")
+
+
+@enrich.command("discourse")
+@click.option("--session", "-s", type=int, default=None, help="Session ID")
+@click.option("--participant", "-p", default=None, help="All sessions for a participant")
+@click.option("--all", "all_sessions", is_flag=True, help="All sessions for all participants")
+@click.option("--force", is_flag=True, help="Re-embed even if embeddings exist")
+def enrich_discourse(session, participant, all_sessions, force):
+    """Embed what reels say (speech, on-screen text, captions) and their comments.
+
+    \b
+    Multilingual sentence model over the full text, for discourse waves.
+    Run after transcribe/OCR/comments. No video needed.
+    """
+    from mirror.enrich.discourse import embed_discourse_session, embed_discourse_all
+
+    if session:
+        counts = embed_discourse_session(session, force=force)
+        label = "Session " + str(session)
+    elif participant or all_sessions:
+        counts = embed_discourse_all(participant if not all_sessions else None, force=force)
+        label = f"{counts.pop('sessions')} sessions"
+    else:
+        console.print("[yellow]Specify --session, --participant, or --all[/yellow]")
+        return
+    console.print(f"{label}: " + ", ".join(f"{v} {k}" for k, v in counts.items()) + " written.")
+    console.print("[dim]Next: mirror waves compute -p <participant> --layer discourse[/dim]")
 
 
 @enrich.command("transcribe")
@@ -1651,41 +1706,55 @@ def export_profile(participant, fmt, output):
 
 @cli.group()
 def waves():
-    """Visual waves: recurring clusters of similar reels across sessions."""
+    """Waves: recurring clusters of similar reels across sessions (visual and discourse)."""
     pass
 
 
 @waves.command("compute")
 @click.option("--participant", "-p", default="default", help="Participant ID")
+@click.option("--layer", type=click.Choice(["all", "visual", "discourse"]), default="all",
+              show_default=True,
+              help="visual = what reels look like; discourse = what they say")
 @click.option("--min-cluster-size", default=5, show_default=True,
               help="Smallest group of reels that counts as a wave")
 @click.option("--text-weight", default=0.5, show_default=True,
-              help="Weight of caption/OCR/transcript text relative to the image (0 = image only)")
-def waves_compute(participant, min_cluster_size, text_weight):
-    """Cluster every embedded reel into visual waves and store a new run."""
-    from mirror.analyze.waves import compute_visual_waves
-    compute_visual_waves(participant, min_cluster_size=min_cluster_size,
-                         text_weight=text_weight)
+              help="Visual layer: weight of caption/OCR/transcript text relative to the image "
+                   "(0 = image only)")
+def waves_compute(participant, layer, min_cluster_size, text_weight):
+    """Cluster reels into waves and store a new run per layer."""
+    if layer in ("all", "visual"):
+        from mirror.analyze.waves import compute_visual_waves
+        compute_visual_waves(participant, min_cluster_size=min_cluster_size,
+                             text_weight=text_weight)
+    if layer in ("all", "discourse"):
+        from mirror.analyze.discourse import compute_discourse_waves
+        compute_discourse_waves(participant, min_cluster_size=min_cluster_size)
 
 
 @waves.command("list")
 @click.option("--participant", "-p", default="default", help="Participant ID")
-@click.option("--run", "run_id", type=int, default=None, help="Run ID (default: latest)")
-def waves_list(participant, run_id):
+@click.option("--layer", type=click.Choice(["visual", "discourse"]), default="visual",
+              show_default=True, help="Which layer's latest run to show")
+@click.option("--run", "run_id", type=int, default=None, help="Run ID (default: latest of the layer)")
+def waves_list(participant, layer, run_id):
     """List waves in a run, largest first, including the unclustered row."""
     from mirror.db.models import get_connection, get_latest_wave_run, get_wave_run, get_run_waves
 
     with get_connection() as conn:
-        run = get_wave_run(conn, run_id) if run_id else get_latest_wave_run(conn, participant)
+        run = get_wave_run(conn, run_id) if run_id else get_latest_wave_run(conn, participant, layer)
         if not run:
-            console.print(f"[yellow]No wave runs yet. Run: mirror waves compute -p {participant}[/yellow]")
+            console.print(f"[yellow]No {layer} wave runs yet. Run: "
+                          f"mirror waves compute -p {participant} --layer {layer}[/yellow]")
             return
         rows = get_run_waves(conn, run["id"])
 
+    extra = ""
+    if run["layer"] == "discourse":
+        extra = f", {run['params'].get('no_words', 0)} with no words"
     console.print(
         f"[dim]One algorithm's slice for one person. Not a sample of culture.[/dim]\n"
-        f"Run {run['id']} ({run['created_at']}): {run['n_reels']} reels, "
-        f"{run['n_waves']} waves, {run['noise_count']} unclustered"
+        f"{run['layer'].capitalize()} run {run['id']} ({run['created_at']}): {run['n_reels']} reels, "
+        f"{run['n_waves']} waves, {run['noise_count']} unclustered{extra}"
     )
     table = Table(show_header=True)
     table.add_column("Wave", justify="right", style="cyan")
@@ -1697,9 +1766,9 @@ def waves_list(participant, run_id):
     table.add_column("Dwell share", justify="right")
     table.add_column("Reel share", justify="right")
     for w in rows:
-        linger = w["dwell_share"] > w["reel_share"] * 1.5 and w["wave_id"] != -1
+        linger = w["dwell_share"] > w["reel_share"] * 1.5 and w["wave_id"] >= 0
         table.add_row(
-            "--" if w["wave_id"] == -1 else str(w["wave_id"]),
+            {-1: "--", -2: "··"}.get(w["wave_id"], str(w["wave_id"])),
             (w["label"] or "") + ("  [dim](renamed)[/dim]" if w.get("human_label") else ""),
             str(w["reel_count"]),
             str(w["session_count"]),

@@ -1,5 +1,5 @@
 """
-Enrichment orchestrator — shared resource management for all 7 enrichment modules.
+Enrichment orchestrator — shared resource management for the enrichment modules.
 
 Ensures audio extracted once, easyocr loaded once, memory cleaned between phases.
 On an 8GB RAM laptop, cannot hold Whisper + easyocr + CLIP simultaneously.
@@ -19,13 +19,15 @@ console = Console()
 logger = logging.getLogger(__name__)
 
 ALL_FEATURES = [
-    "transcribe", "ocr", "audio_id", "engagement", "ads", "aesthetics", "audio_mood",
+    "transcribe", "ocr", "comments", "audio_id", "engagement", "ads", "aesthetics",
+    "audio_mood",
 ]
 
 # Feature -> optional dependency check
 _FEATURE_DEPS = {
     "transcribe": ("faster_whisper", "faster-whisper>=1.0", "transcribe"),
     "ocr": ("easyocr", "easyocr>=1.7", "ocr"),
+    "comments": ("easyocr", "easyocr>=1.7", "ocr"),
     "audio_id": ("acoustid", "pyacoustid>=1.3", "audio"),
     "engagement": ("easyocr", "easyocr>=1.7", "ocr"),
     "ads": ("easyocr", "easyocr>=1.7", "ocr"),
@@ -128,7 +130,7 @@ def enrich_session(session_id: int, features: list[str] = None,
 
     # Determine which phases are needed
     audio_features = [f for f in available_features if f in ("transcribe", "audio_id", "audio_mood")]
-    ocr_features = [f for f in available_features if f in ("ocr", "engagement", "ads")]
+    ocr_features = [f for f in available_features if f in ("ocr", "comments", "engagement", "ads")]
     vision_features = [f for f in available_features if f in ("aesthetics",)]
 
     # =========================================================================
@@ -210,6 +212,12 @@ def enrich_session(session_id: int, features: list[str] = None,
                 "ocr", session_id, force, db_path, data_dir, **kwargs,
             )
 
+        if "comments" in ocr_features:
+            results["comments"] = _run_feature(
+                "comments", session_id, force, db_path, data_dir,
+                platform=platform, **kwargs,
+            )
+
         if "engagement" in ocr_features:
             results["engagement"] = _run_feature(
                 "engagement", session_id, force, db_path, data_dir,
@@ -286,6 +294,13 @@ def _run_feature(feature: str, session_id: int, force: bool,
             from mirror.enrich.ocr import ocr_session
             ocr_session(
                 session_id, force=force,
+                db_path=db_path, data_dir=data_dir,
+            )
+
+        elif feature == "comments":
+            from mirror.enrich.comments import read_comments_session
+            read_comments_session(
+                session_id, platform=platform, force=force,
                 db_path=db_path, data_dir=data_dir,
             )
 
@@ -405,6 +420,11 @@ def get_enrichment_status(db_path: Path = None) -> list[dict]:
                 "reels": len(reels),
                 "transcribe": _has_data("reel_transcripts", first_reel),
                 "ocr": _has_data("reel_ocr", first_reel),
+                # comments: every reel with an open sheet has been checked
+                "comments": conn.execute(
+                    """SELECT COUNT(*) FROM reel_comments c JOIN reels r ON c.reel_id = r.id
+                       WHERE r.session_id = ? AND c.confirmed IS NULL""", (sid,)
+                ).fetchone()[0] == 0,
                 "audio_id": _has_data("reel_audio", first_reel),
                 "engagement": _has_data("reel_engagement", first_reel),
                 "ads": _has_data("reel_ads", first_reel),
