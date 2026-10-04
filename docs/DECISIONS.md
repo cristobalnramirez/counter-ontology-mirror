@@ -169,10 +169,18 @@ and read the comments when they are opened.
 - **Order in Phase 2:** comments run before on-screen OCR, like counts, and ad detection,
   so those three only steer around confirmed sheets (and unchecked candidates), not
   candidates OCR already rejected.
-- **Timestamps are real frame times.** iPhone recordings have a variable frame rate, so
-  scene and sheet times now come from each frame's own timestamp instead of
-  frame_index / fps, matching how every later step seeks. This also corrects dwell on
-  long phone recordings.
+- **Timestamps are real frame times, and frames are read exactly.** iPhone recordings have
+  a variable frame rate. Scene and sheet times now come from each frame's own timestamp
+  (which also corrects dwell on long recordings), and every single-frame read (thumbnails,
+  on-screen OCR, comments, like counts, ads) goes through `mirror/utils/frames.py`, which
+  uses ffmpeg's accurate input seek. OpenCV's seek landed up to several seconds off on a
+  VFR test clip; ffmpeg lands on the frame shown at that time or the next one, about 50 ms
+  per read. OpenCV remains the fallback when ffmpeg is missing.
+- **Residual risk in comment text:** if OCR misses both a commenter's header line and the
+  "Reply" line above it, that commenter's display name can join the previous comment's
+  text. Handles are still caught by the @-scrub and the header rule; display names are not.
+  Check a few stored comments after the first real sessions (`mirror enrich comments`
+  prints counts; the dashboard shows them under "What came back").
 - **OCR reads English and Spanish** (`easyocr.Reader(["en", "es"])`, the Latin-script
   model), for on-screen text and comments alike.
 - **Failure handling in the watcher.** Comment reading needs the video, so its failure keeps

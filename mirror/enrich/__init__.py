@@ -232,8 +232,23 @@ def enrich_session(session_id: int, features: list[str] = None,
                 platform=platform, **kwargs,
             )
 
-        # Free OCR model memory
+        # Free OCR model memory: drop the reader singleton, not just collect
+        try:
+            from mirror.enrich import ocr as _ocr
+            _ocr._ocr_reader = None
+        except Exception:
+            pass
         gc.collect()
+
+        # Reels whose "comment sheet" OCR rejected get the picture ingest held back.
+        # CLIP work, so it runs here, after easyocr is gone.
+        if "comments" in ocr_features:
+            try:
+                from mirror.enrich.comments import restore_held_thumbnails
+                restore_held_thumbnails(session_id, db_path=db_path, data_dir=data_dir)
+            except Exception as e:
+                logger.warning(f"Thumbnail restore failed: {e}")
+                results["comments"] = f"error: thumbnail restore failed ({e})"
 
     # =========================================================================
     # Phase 3: Vision features (independent)

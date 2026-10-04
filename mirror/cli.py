@@ -985,7 +985,11 @@ def enrich_comments(session, participant, all_sessions, force):
     from mirror.enrich.comments import read_comments_session, read_comments_all_sessions
 
     if session:
-        st = read_comments_session(session, force=force)
+        from mirror.enrich.comments import restore_held_thumbnails
+        try:
+            st = read_comments_session(session, force=force)
+        finally:
+            restore_held_thumbnails(session)
         console.print(f"Session {session}: {st.get('confirmed', 0)} sheet(s), "
                       f"{st.get('comments', 0)} comments.")
     elif participant or all_sessions:

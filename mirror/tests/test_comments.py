@@ -412,8 +412,10 @@ def test_held_thumbnail_restored_when_not_a_sheet(env, mock_clip, fake_sheet_ocr
         sid = add_session(conn, "me", "video", "2026-10-03T20:00:00", source_file=str(video))
         rid = add_reel(conn, sid, reel_index=0, duration_viewed_sec=6.0)   # held: no picture
         add_reel_comments(conn, rid, sheet_spans=[[0.0, 6.0]], sheet_seconds=6.0, thumb_in_sheet=True)
-    stats = cm.read_comments_session(sid, db_path=env["db_path"], data_dir=env["data_dir"])
-    assert stats["thumbnails_restored"] == 1
+    cm.read_comments_session(sid, db_path=env["db_path"], data_dir=env["data_dir"])
+    with get_connection(env["db_path"]) as conn:     # nothing made during the OCR phase
+        assert conn.execute("SELECT thumbnail_path FROM reels WHERE id = ?", (rid,)).fetchone()[0] is None
+    assert cm.restore_held_thumbnails(sid, db_path=env["db_path"], data_dir=env["data_dir"]) == 1
     with get_connection(env["db_path"]) as conn:
         reel = conn.execute("SELECT thumbnail_path, embedding FROM reels WHERE id = ?", (rid,)).fetchone()
         row = get_reel_comments(conn, rid)
@@ -461,3 +463,95 @@ def test_comments_run_before_ocr_in_phase_2(monkeypatch, env):
     enrich.enrich_session(1, features=["ocr", "comments", "engagement", "ads"], db_path=env["db_path"],
                           data_dir=env["data_dir"])
     assert order == ["comments", "ocr", "engagement", "ads"]
+    assert ocr._ocr_reader is None                   # released before CLIP work
+
+
+def test_ui_words_never_open_a_name_line():
+    lines = _lines(["Comments", "maria.lpz 2d", "first comment here", "Reply",
+                    "juan perez99 5h", "great stuff man", "Reply",
+                    "Maria Lopez", "this one is a display name", "GIF",
+                    "Juan Perez", "no manches que buen video", "Add a comment..."])
+    ok, comments = cm.comments_from_lines(lines, H, CFG)
+    assert comments == ["first comment here", "great stuff man", "this one is a display name",
+                        "no manches que buen video"]
+
+
+def test_meta_words_inside_real_comments_survive():
+    lines = _lines(["Comments", "ana.b 2d", "me gusta", "mucho este video amiga", "Reply",
+                    "lu_lu 1h", "😂😂 100", "Add a comment..."])
+    ok, comments = cm.comments_from_lines(lines, H, CFG)
+    assert comments == ["me gusta mucho este video amiga", "😂😂 100"]
+
+
+def test_handed_over_comments_survive_a_rejected_host():
+    row = {"confirmed": 0, "sheet_only": 0, "comments": [], "attached_comments": ["second one here"]}
+    assert cm.all_comments(row) == ["second one here"]
+    assert cm.all_comments({"confirmed": 1, "sheet_only": 1, "comments": ["x y"]}) == []
+
+
+def test_old_reel_comments_table_gains_new_columns(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("""CREATE TABLE reel_comments (id INTEGER PRIMARY KEY, reel_id INTEGER UNIQUE,
+                   sheet_spans TEXT, sheet_seconds REAL, thumb_in_sheet INTEGER, confirmed INTEGER,
+                   sheet_only INTEGER, comments TEXT, comments_seen INTEGER, frames_read INTEGER,
+                   created_at TEXT, updated_at TEXT)""")
+    con.commit()
+    con.close()
+    with get_connection(db) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(reel_comments)")}
+    assert {"attached_comments", "attached_seconds"} <= cols
+
+
+def test_bulk_comment_reading_continues_past_a_failing_session(env, fake_sheet_ocr, monkeypatch):
+    sid, _ = _session_with_sheets(env, {0: [[2.0, 4.0]]})
+    calls = []
+    real = cm.read_comments_session
+
+    def first_fails(session_id, **kw):
+        calls.append(session_id)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return real(session_id, **kw)
+    monkeypatch.setattr(cm, "read_comments_session", first_fails)
+    with get_connection(env["db_path"]) as conn:
+        sid2 = add_session(conn, "me", "video", "2026-10-04T20:00:00",
+                           source_file=str(env["tmp"] / "rec.mp4"))
+    totals = cm.read_comments_all_sessions("me", db_path=env["db_path"])
+    assert len(calls) == 2 and totals["failed"] == 1
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+def test_frame_reads_are_exact_on_variable_frame_rate_video(tmp_path):
+    """iPhone recordings are VFR; OpenCV's seek lands seconds off on them."""
+    import subprocess
+    from mirror.utils.frames import read_frame_at
+    lines, t, i = ["ffconcat version 1.0"], 0.0, 0
+    while t < 20:
+        fps = 30 if int(t) % 6 < 3 else 4
+        img = np.full((64, 32, 3), (i * 7) % 256, np.uint8)
+        img[:, :, 1] = i % 256
+        cv2.imwrite(str(tmp_path / f"f{i:04d}.png"), img)
+        lines += [f"file f{i:04d}.png", f"duration {1 / fps:.6f}"]
+        t += 1 / fps
+        i += 1
+    (tmp_path / "list.txt").write_text(chr(10).join(lines))
+    video = tmp_path / "vfr.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-i", str(tmp_path / "list.txt"),
+                    "-vsync", "vfr", "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv444p", str(video)],
+                   check=True)
+    cap, seq = cv2.VideoCapture(str(video)), []
+    while True:
+        ok, f = cap.read()
+        if not ok:
+            break
+        seq.append((cap.get(cv2.CAP_PROP_POS_MSEC) / 1000, f))
+    for target in (1.0, 4.5, 9.2, 13.0, 17.7):
+        # the frame on screen at target, or the very next one (ffmpeg picks the first
+        # frame at or after the time): never one further away
+        before = max((p for p in seq if p[0] <= target + 1e-6), key=lambda p: p[0])
+        after = min((p for p in seq if p[0] >= target - 1e-6), key=lambda p: p[0])
+        got = read_frame_at(video, target)
+        assert got is not None
+        assert any(np.abs(got.astype(int) - c[1].astype(int)).max() <= 3 for c in (before, after)), target

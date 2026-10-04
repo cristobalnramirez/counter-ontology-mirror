@@ -91,15 +91,9 @@ def _extract_frame_at(video_path: Path, timestamp_sec: float) -> np.ndarray | No
     Returns:
         BGR numpy array, or None if extraction fails.
     """
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        return None
-
-    cap.set(cv2.CAP_PROP_POS_MSEC, timestamp_sec * 1000.0)
-    ret, frame = cap.read()
-    cap.release()
-
-    return frame if ret else None
+    # Accurate on variable-frame-rate phone recordings (see mirror/utils/frames.py)
+    from mirror.utils.frames import read_frame_at
+    return read_frame_at(video_path, timestamp_sec)
 
 
 def ocr_frame(frame: np.ndarray, zones: list[dict] = None) -> list[str]:

@@ -34,7 +34,24 @@ def init_db(db_path: Path | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
 
     conn.executescript(SCHEMA)
+    _ensure_columns(conn)
     return conn
+
+
+# Columns added to an enrichment table after it first existed. CREATE TABLE IF NOT
+# EXISTS cannot add them to an existing table, so they are added here. Never used
+# for the core reels table.
+_ADDED_COLUMNS = {
+    "reel_comments": {"attached_comments": "TEXT", "attached_seconds": "REAL DEFAULT 0"},
+}
+
+
+def _ensure_columns(conn: sqlite3.Connection):
+    for table, cols in _ADDED_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols.items():
+            if have and name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 
 @contextmanager

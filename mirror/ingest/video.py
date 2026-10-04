@@ -104,9 +104,15 @@ def detect_scenes(video_path: str, threshold: float = 30.0,
 
     cap.release()
 
-    # Fall back to frame_index / fps when the container gives no usable timestamps
-    if len(times) > 1 and any(b <= a for a, b in zip(times, times[1:])):
+    # Timestamps: a container without them (all zero, or mostly not increasing) falls
+    # back to frame_index / fps; an occasional repeated stamp is nudged forward.
+    stalls = sum(1 for a, b in zip(times, times[1:]) if b <= a)
+    if len(times) > 1 and stalls > 0.1 * (len(times) - 1):
         times = [i / fps for i in range(len(times))]
+    else:
+        for i in range(1, len(times)):
+            if times[i] <= times[i - 1]:
+                times[i] = times[i - 1] + 1e-3
     if not times:
         return [], [], fps
 
@@ -134,12 +140,9 @@ def extract_representative_frame(video_path: str, scene: dict,
     if at_sec is None:
         at_sec = (scene["start_sec"] + scene["end_sec"]) / 2.0
     at_sec = min(max(at_sec, scene["start_sec"]), scene["end_sec"])
-    cap = cv2.VideoCapture(str(video_path))
-    cap.set(cv2.CAP_PROP_POS_MSEC, at_sec * 1000.0)
-    ret, frame = cap.read()
-    cap.release()
-
-    if not ret:
+    from mirror.utils.frames import read_frame_at
+    frame = read_frame_at(video_path, at_sec)
+    if frame is None:
         raise ValueError(f"Could not read the frame at {at_sec:.2f}s from {video_path}")
     return frame
 
@@ -294,8 +297,14 @@ def ingest_video(
                 # the comment list would carry strangers' handles and avatars.
                 spans = clip_spans(sheet_spans, scene["start_sec"], scene["end_sec"])
                 rep_sec, rep_clear = clear_time(scene["start_sec"], scene["end_sec"], spans)
-                frame = extract_representative_frame(str(video_path), scene,
-                                                     at_sec=rep_sec, fps=fps)
+                try:
+                    frame = extract_representative_frame(str(video_path), scene,
+                                                         at_sec=rep_sec, fps=fps)
+                except ValueError as e:
+                    # one unreadable frame never stops the session: the reel is kept,
+                    # without a picture
+                    console.print(f"  [yellow]Reel {i}: {e}[/yellow]")
+                    frame, rep_clear = None, False
 
                 # Every frame of this scene looked like the comment sheet: store no
                 # picture and no image embedding until OCR settles it (the comments
@@ -303,7 +312,10 @@ def ingest_video(
                 held = not rep_clear
 
                 # Classify with CLIP
-                classification = classify_scene(frame, generate_embedding=generate_embeddings and not held)
+                if frame is None:
+                    classification = {"tags": {}, "embedding": None}
+                else:
+                    classification = classify_scene(frame, generate_embedding=generate_embeddings and not held)
                 if held:
                     classification["embedding"] = None
 
@@ -312,7 +324,7 @@ def ingest_video(
 
                 # Save thumbnail
                 thumb_path = None
-                if save_thumbnails and not held:
+                if save_thumbnails and not held and frame is not None:
                     thumb_dir = data_dir / "frames" / session_name
                     thumb_path = save_thumbnail(
                         frame, thumb_dir / f"reel_{i:03d}_thumb.jpg"
@@ -352,7 +364,7 @@ def ingest_video(
                 if spans:
                     add_reel_comments(conn, reel_id, sheet_spans=spans,
                                       sheet_seconds=covered_seconds(spans),
-                                      thumb_in_sheet=not rep_clear)
+                                      thumb_in_sheet=held and frame is not None)
 
                 del frame  # Free memory
                 progress.advance(task)

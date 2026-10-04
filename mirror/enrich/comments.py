@@ -142,9 +142,8 @@ def is_handle_line(line: str, time_patterns: list[re.Pattern]) -> bool:
     return len(rest) <= 1  # a stray badge glyph may survive OCR
 
 
-_META_WORDS = {"reply", "replies", "responder", "respuestas", "like", "likes", "me", "gusta",
-               "ago", "hace", "see", "translation", "ver", "traducción", "author", "creator",
-               "liked", "by", "view", "more", "hide", "ocultar"}
+_META_WORDS = {"reply", "replies", "responder", "respuestas", "ago", "hace", "likes",
+               "author", "creator", "autor", "creador"}
 _LEADING_RE = re.compile(r"^[\s—–\-•·|>]+")
 
 
@@ -157,7 +156,7 @@ def is_meta_line(line: str, time_patterns: list[re.Pattern]) -> bool:
         stripped = p.sub(" ", stripped)
     raw_words = [w for w in re.split(r"[\s·•|]+", stripped) if w]
     words = [w for w in raw_words if w not in _META_WORDS]
-    had_meta = stripped != t or len(words) < len(raw_words) or any(c.isdigit() for c in t)
+    had_meta = stripped != t or len(words) < len(raw_words)
     # an emoji-only comment has no letters either, but nothing meta in it
     return had_meta and not any(ch.isalpha() for w in words for ch in w)
 
@@ -212,15 +211,18 @@ def comments_from_lines(lines: list[dict], frame_h: float, cfg: dict) -> tuple[b
         text = _LEADING_RE.sub("", ln["text"]).strip()
         if not text:
             continue
+        # Interface lines are tested before handles: "Reply" or "GIF" alone is
+        # handle-shaped, and taking it for a header would let the next line (a name)
+        # through as text.
         if marker_kind(text, markers):
             flush()
+            expect_name = True
+        elif is_ui_line(text, ui) or is_meta_line(text, times):
+            flush()  # "Reply" / "2d ago Reply" lines close a comment
             expect_name = True
         elif is_handle_line(text, times):
             flush()  # a new commenter starts; the header itself is never kept
             expect_name = False
-        elif is_ui_line(text, ui) or is_meta_line(text, times):
-            flush()  # "Reply" / "2d ago Reply" lines close a comment
-            expect_name = True
         elif expect_name:
             expect_name = False  # the writer's name (or handle + text inline): dropped
         else:
@@ -334,7 +336,7 @@ def read_comments_session(session_id: int, platform: str = "instagram", force: b
         rows = get_session_comments(conn, session_id)
 
     stats = {"candidates": len(rows), "confirmed": 0, "comments": 0, "skipped": 0,
-             "failed": 0, "sheet_only": 0, "thumbnails_restored": 0}
+             "failed": 0, "sheet_only": 0}
     todo = [r for r in rows if r["sheet_spans"] and (force or r["confirmed"] is None)]
     stats["skipped"] = len(rows) - len(todo)
     if not todo:
@@ -373,11 +375,9 @@ def read_comments_session(session_id: int, platform: str = "instagram", force: b
             )
             if result["confirmed"] and (sheet_only or crow["thumb_in_sheet"]):
                 _drop_sheet_image(conn, reel)
-            elif not result["confirmed"] and crow["thumb_in_sheet"]:
-                # ingest held this reel's thumbnail back because every frame looked
-                # like a sheet; OCR says it is not one, so make it now
-                if _restore_thumbnail(conn, reel, video_path, data_dir):
-                    stats["thumbnails_restored"] += 1
+            # (a rejected candidate whose thumbnail ingest held back keeps
+            # thumb_in_sheet=1 and confirmed=0; restore_held_thumbnails() makes the
+            # picture after the OCR phase, so CLIP and easyocr are never loaded together)
         if result["confirmed"]:
             stats["confirmed"] += 1
             stats["comments"] += len(result["comments"])
@@ -431,9 +431,11 @@ def _fold_sheet_only_reels(conn, session_id: int):
 def all_comments(row: dict | None) -> list[str]:
     """A reel's comments: read on its own sheet plus any handed over by a sheet-only
     scene that followed it. Sheet-only rows contribute nothing here."""
-    if not row or row.get("sheet_only") or not row.get("confirmed"):
+    if not row or row.get("sheet_only"):
         return []
-    return merge_comments(row.get("comments") or [], row.get("attached_comments") or [])
+    own = row.get("comments") or [] if row.get("confirmed") else []
+    # handed-over comments were confirmed on the sheet-only row they came from
+    return merge_comments(own, row.get("attached_comments") or [])
 
 
 def _drop_sheet_image(conn, reel: dict):
@@ -447,6 +449,32 @@ def _drop_sheet_image(conn, reel: dict):
             logger.warning(f"Could not delete sheet thumbnail {path}: {e}")
     conn.execute("UPDATE reels SET thumbnail_path = NULL, embedding = NULL WHERE id = ?",
                  (reel["id"],))
+
+
+def restore_held_thumbnails(session_id: int, db_path: Path = None, data_dir: Path = None) -> int:
+    """Make the thumbnail and image embedding ingest held back for reels whose
+    "comment sheet" OCR rejected. Loads CLIP: call it outside the OCR phase.
+    Returns the number restored."""
+    from mirror.db.models import get_connection, get_session_comments, get_session_reels
+
+    with get_connection(db_path) as conn:
+        held = [r["reel_id"] for r in get_session_comments(conn, session_id)
+                if r.get("thumb_in_sheet") and r.get("confirmed") == 0]
+        if not held:
+            return 0
+        session = dict(conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone())
+        reels = {r["id"]: r for r in get_session_reels(conn, session_id)}
+    source = session.get("source_file")
+    if not source or not Path(source).exists():
+        return 0
+    restored = 0
+    for rid in held:
+        with get_connection(db_path) as conn:
+            if _restore_thumbnail(conn, reels[rid], Path(source), data_dir):
+                restored += 1
+    if restored:
+        console.print(f"  Restored {restored} thumbnail(s) that were not comment sheets")
+    return restored
 
 
 def _restore_thumbnail(conn, reel: dict, video_path: Path, data_dir: Path | None) -> bool:
@@ -484,15 +512,18 @@ def read_comments_all_sessions(participant_id: str = None, force: bool = False,
 
     with get_connection(db_path) as conn:
         sessions = get_all_sessions(conn, participant_id)
-    totals = {"sessions": 0, "confirmed": 0, "comments": 0}
+    totals = {"sessions": 0, "confirmed": 0, "comments": 0, "failed": 0}
     for s in sessions:
         if s.get("source") != "video":
             continue
         try:
             st = read_comments_session(s["id"], force=force, db_path=db_path)
-        except FileNotFoundError as e:
+        except Exception as e:  # one session failing never stops the others
             console.print(f"  [yellow]Session {s['id']}: {e}[/yellow]")
+            totals["failed"] += 1
             continue
+        finally:
+            restore_held_thumbnails(s["id"], db_path=db_path)
         totals["sessions"] += 1
         totals["confirmed"] += st.get("confirmed", 0)
         totals["comments"] += st.get("comments", 0)
