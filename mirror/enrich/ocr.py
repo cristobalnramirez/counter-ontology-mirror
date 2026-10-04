@@ -153,15 +153,16 @@ def ocr_reel(reel: dict, session: dict, data_dir: Path,
 
     # Open comment sheet: frames there show the comment list, not the reel.
     # (spans and thumb_in_sheet come from reel_comments, written at ingest)
+    from mirror.ingest.comment_sheet import spans_to_avoid
     sheet = reel.get("_comment_sheet") or {}
-    spans = sheet.get("sheet_spans") or []
+    spans = spans_to_avoid(sheet)
 
     all_texts = []
     frames_processed = 0
 
     # --- Frame 1: thumbnail (already on disk) ---
     thumb_path = reel.get("thumbnail_path")
-    if thumb_path and Path(thumb_path).exists() and not sheet.get("thumb_in_sheet"):
+    if thumb_path and Path(thumb_path).exists() and not (sheet.get("thumb_in_sheet") and spans):
         thumb_frame = cv2.imread(str(thumb_path))
         if thumb_frame is not None:
             texts = ocr_frame(thumb_frame, zones)

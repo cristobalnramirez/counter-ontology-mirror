@@ -242,19 +242,27 @@ def extract_engagement_session(session_id: int, platform: str = "instagram",
                     continue
 
                 start_sec = scene["start_sec"]
-                duration = scene["end_sec"] - scene["start_sec"]
+                end_sec = scene["end_sec"]
+                duration = end_sec - start_sec
+
+                # Never read a like count off the comment sheet (it would be a comment's)
+                from mirror.db.models import get_reel_comments
+                from mirror.ingest.comment_sheet import spans_to_avoid, sheet_free
+                with get_connection(db_path) as conn:
+                    spans = spans_to_avoid(get_reel_comments(conn, reel_id))
 
                 # Primary attempt: start + 1.0s (UI render delay)
-                frame = _extract_frame_at(video_path, start_sec + 1.0)
                 like_count, confidence = None, 0.0
+                t1 = sheet_free(start_sec + 1.0, start_sec, end_sec, spans)
+                frame = _extract_frame_at(video_path, t1) if t1 is not None else None
 
                 if frame is not None:
                     like_count, confidence = _extract_like_count(frame, platform)
 
                 # Fallback: mid-point of the reel
                 if like_count is None and duration > 0:
-                    fallback_sec = start_sec + duration / 2
-                    frame2 = _extract_frame_at(video_path, fallback_sec)
+                    t2 = sheet_free(start_sec + duration / 2, start_sec, end_sec, spans)
+                    frame2 = _extract_frame_at(video_path, t2) if t2 is not None else None
                     if frame2 is not None:
                         like_count, confidence = _extract_like_count(frame2, platform)
 

@@ -207,15 +207,17 @@ def enrich_session(session_id: int, features: list[str] = None,
         except Exception as e:
             logger.warning(f"easyocr pre-warm failed: {e}")
 
-        if "ocr" in ocr_features:
-            results["ocr"] = _run_feature(
-                "ocr", session_id, force, db_path, data_dir, **kwargs,
-            )
-
+        # comments first: it settles which candidate sheet spans are real, so ocr,
+        # engagement, and ads only steer around confirmed sheets
         if "comments" in ocr_features:
             results["comments"] = _run_feature(
                 "comments", session_id, force, db_path, data_dir,
                 platform=platform, **kwargs,
+            )
+
+        if "ocr" in ocr_features:
+            results["ocr"] = _run_feature(
+                "ocr", session_id, force, db_path, data_dir, **kwargs,
             )
 
         if "engagement" in ocr_features:

@@ -13,7 +13,9 @@ Figure building is kept in pure functions (tested without Streamlit);
 render_waves() is the Streamlit layer.
 """
 
+import html
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -277,6 +279,15 @@ def wave_table_rows(waves: list[dict]) -> list[dict]:
             "linger ×": round((w["dwell_share"] or 0.0) / reel_share, 2) if reel_share else None,
         })
     return out
+
+
+_MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|>~])")
+
+
+def md_escape(text: str) -> str:
+    """Text from other people's posts, made inert: HTML escaped (no tags, no remote
+    images) and Markdown syntax escaped (no links or image embeds)."""
+    return _MD_SPECIAL.sub(r"\\\1", html.escape(text or "", quote=False))
 
 
 def snippet(text: str | None, limit: int = 220) -> str:
@@ -555,11 +566,9 @@ def _render_discourse_detail(st, wave: dict, member_ids: list[int]):
                 f"SELECT reel_id, text_source, text FROM reel_discourse WHERE reel_id IN ({marks})",
                 member_ids):
             drows.setdefault(r["reel_id"], {})[r["text_source"]] = r["text"]
-        comments = {}
-        for r in conn.execute(
-                f"SELECT reel_id, comments FROM reel_comments WHERE confirmed = 1 "
-                f"AND reel_id IN ({marks})", member_ids):
-            comments[r["reel_id"]] = json.loads(r["comments"]) if r["comments"] else []
+        from mirror.db.models import get_reel_comments
+        from mirror.enrich.comments import all_comments
+        comments = {rid: all_comments(get_reel_comments(conn, rid)) for rid in member_ids}
         sounds = {}
         for r in conn.execute(
                 f"SELECT reel_id, audio_label FROM reel_dom WHERE reel_id IN ({marks})", member_ids):
@@ -579,7 +588,9 @@ def _render_discourse_detail(st, wave: dict, member_ids: list[int]):
         quotes = wave_quotes(wave, drows)
         if quotes:
             for q in quotes:
-                st.markdown(f"> {q['text']}  \n<span class='data-label'>{q['source']}</span>",
+                # other people's text: never rendered as HTML or Markdown
+                st.markdown(f"> {md_escape(q['text'])}  \n"
+                            f"<span class='data-label'>{q['source']}</span>",
                             unsafe_allow_html=True)
         else:
             st.caption("No text stored for the representative reels.")
@@ -587,14 +598,14 @@ def _render_discourse_detail(st, wave: dict, member_ids: list[int]):
     n_threads, sample = wave_comments(member_ids, comments)
     st.markdown(f"**What came back** · comments read on {n_threads} of {len(member_ids)} reels")
     if sample:
-        st.markdown("\n".join(f"- {c}" for c in sample))
+        st.markdown("\n".join(f"- {md_escape(c)}" for c in sample))
     else:
         st.caption("No comments read for this wave. Open the comments while recording "
                    "and they are read automatically, as text only.")
 
     top_sounds = wave_sounds(member_ids, sounds)
     if top_sounds:
-        st.markdown("**Sounds** · " + " · ".join(f"{name} ({n})" for name, n in top_sounds))
+        st.markdown("**Sounds** · " + " · ".join(f"{md_escape(name)} ({n})" for name, n in top_sounds))
 
 
 def _render_crosstab(st, participant_id: str, all_runs: list[dict]):

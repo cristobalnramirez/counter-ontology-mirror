@@ -374,6 +374,8 @@ CREATE TABLE IF NOT EXISTS reel_comments (
     sheet_only INTEGER DEFAULT 0,     -- this "reel" was a scene cut inside the comments
     comments TEXT,                    -- JSON array of comment strings (handles scrubbed)
     comments_seen INTEGER DEFAULT 0,
+    attached_comments TEXT,           -- JSON array handed over by a following sheet-only scene
+    attached_seconds REAL DEFAULT 0,  -- that scene's sheet time
     frames_read INTEGER DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT
@@ -1614,13 +1616,15 @@ def set_wave_human_label(conn: sqlite3.Connection, run_id: int, wave_id: int,
 # --- Comments (phone path, read off the comment sheet) ---
 
 _COMMENT_FIELDS = ("sheet_spans", "sheet_seconds", "thumb_in_sheet", "confirmed",
-                   "sheet_only", "comments", "comments_seen", "frames_read")
+                   "sheet_only", "comments", "comments_seen", "frames_read",
+                   "attached_comments", "attached_seconds")
+_COMMENT_JSON = ("sheet_spans", "comments", "attached_comments")
 
 
 def _comments_row(row) -> dict:
     d = dict(row)
-    for key in ("sheet_spans", "comments"):
-        d[key] = json.loads(d[key]) if d.get(key) else ([] if key == "comments" else [])
+    for key in _COMMENT_JSON:
+        d[key] = json.loads(d[key]) if d.get(key) else []
     return d
 
 
@@ -1635,7 +1639,7 @@ def add_reel_comments(conn: sqlite3.Connection, reel_id: int, **data) -> int:
         raise ValueError(f"unknown reel_comments fields: {sorted(unknown)}")
     values = {}
     for key, val in data.items():
-        if key in ("sheet_spans", "comments") and val is not None:
+        if key in _COMMENT_JSON and val is not None:
             val = json.dumps(val, ensure_ascii=False)
         elif key in ("thumb_in_sheet", "confirmed", "sheet_only") and val is not None:
             val = int(bool(val))

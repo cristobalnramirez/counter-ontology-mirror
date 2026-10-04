@@ -365,3 +365,14 @@ def test_page_discourse_layer_without_a_run(env, mock_clip, fast_umap):
     at.radio(key="waves_layer").set_value("Discourse · what it says").run()
     assert not at.exception
     assert any("--layer discourse" in c.value for c in at.code)
+
+
+def test_short_filler_only_drops_when_it_is_everything():
+    assert dsc.clean_transcript("I love you") == "I love you"
+    assert dsc.clean_transcript("thank you thank you bye") == ""
+
+
+def test_dashboard_text_is_inert():
+    from mirror.dashboard import waves_view as wv
+    out = wv.md_escape('<img src="https://tracker/x.png"> ![a](https://t) [link](https://t)')
+    assert "<img" not in out and "](" not in out

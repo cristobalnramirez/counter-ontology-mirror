@@ -305,20 +305,26 @@ def detect_ads_reel(reel: dict, session: dict, data_dir: Path,
         return _empty_ad_result(reel)
 
     start_sec = scene["start_sec"]
-    duration = scene["end_sec"] - scene["start_sec"]
+    end_sec = scene["end_sec"]
+    duration = end_sec - start_sec
+
+    # Stay off the comment sheet: a comment saying "paid partnership" is not an ad
+    from mirror.ingest.comment_sheet import spans_to_avoid, sheet_free
+    spans = spans_to_avoid(reel.get("_comment_sheet"))
 
     best_result = None
 
     # Frame 1: near the start (thumbnail timestamp + small offset)
-    frame1 = _extract_frame_at(video_path, start_sec + 0.5)
+    t1 = sheet_free(start_sec + 0.5, start_sec, end_sec, spans)
+    frame1 = _extract_frame_at(video_path, t1) if t1 is not None else None
     if frame1 is not None:
         result1 = detect_ads_frame(frame1, platform, ad_strings)
         best_result = result1
 
     # Frame 2: 25% through the reel
     if duration > 0.5:
-        frame2_sec = start_sec + duration * 0.25
-        frame2 = _extract_frame_at(video_path, frame2_sec)
+        frame2_sec = sheet_free(start_sec + duration * 0.25, start_sec, end_sec, spans)
+        frame2 = _extract_frame_at(video_path, frame2_sec) if frame2_sec is not None else None
         if frame2 is not None:
             result2 = detect_ads_frame(frame2, platform, ad_strings)
             # Take higher-confidence result
@@ -422,6 +428,9 @@ def detect_ads_session(session_id: int, platform: str = "instagram",
                     continue
 
             try:
+                from mirror.db.models import get_reel_comments
+                with get_connection(db_path) as conn:
+                    reel = dict(reel, _comment_sheet=get_reel_comments(conn, reel_id))
                 result = detect_ads_reel(reel, session, data_dir, platform, ad_strings)
 
                 with get_connection(db_path) as conn:

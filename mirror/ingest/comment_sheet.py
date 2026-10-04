@@ -133,3 +133,21 @@ def clear_time(start: float, end: float, spans: list[list[float]],
     if a <= target <= b:
         return target, True
     return (a + b) / 2.0, True
+
+
+def spans_to_avoid(row: dict | None) -> list[list[float]]:
+    """Sheet spans a frame reader must stay out of: the candidate spans, unless OCR
+    already showed they were not a sheet (confirmed == 0)."""
+    if not row or row.get("confirmed") == 0:
+        return []
+    return row.get("sheet_spans") or []
+
+
+def sheet_free(t: float, start: float, end: float,
+               spans: list[list[float]]) -> float | None:
+    """t if it is off the sheet, else the nearest sheet-free time in the scene, else None."""
+    if not in_spans(t, spans):
+        return t
+    span = max(end - start, 1e-6)
+    t2, ok = clear_time(start, end, spans, (t - start) / span)
+    return t2 if ok else None

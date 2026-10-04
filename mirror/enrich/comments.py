@@ -133,11 +133,33 @@ def is_handle_line(line: str, time_patterns: list[re.Pattern]) -> bool:
         rest = (rest + " " + parts[1]).strip()
     if not _HANDLE_RE.fullmatch(first):
         return False
+    if any(p.fullmatch(first) for p in time_patterns):
+        return False  # "2d" alone is a time stamp, not a person
     for p in time_patterns:
         rest = p.sub(" ", rest)
     rest = _HEADER_SEP_RE.sub(" ", rest)
     rest = re.sub(r"[^\w]", "", rest, flags=re.UNICODE)
     return len(rest) <= 1  # a stray badge glyph may survive OCR
+
+
+_META_WORDS = {"reply", "replies", "responder", "respuestas", "like", "likes", "me", "gusta",
+               "ago", "hace", "see", "translation", "ver", "traducción", "author", "creator",
+               "liked", "by", "view", "more", "hide", "ocultar"}
+_LEADING_RE = re.compile(r"^[\s—–\-•·|>]+")
+
+
+def is_meta_line(line: str, time_patterns: list[re.Pattern]) -> bool:
+    """A line under a comment with only time, counts, and actions: "2d ago Reply",
+    "3h  12 likes  Reply", "hace 5 h Responder". No letters remain once those go."""
+    t = _SPACE_RE.sub(" ", line.lower()).strip()
+    stripped = t
+    for p in time_patterns:
+        stripped = p.sub(" ", stripped)
+    raw_words = [w for w in re.split(r"[\s·•|]+", stripped) if w]
+    words = [w for w in raw_words if w not in _META_WORDS]
+    had_meta = stripped != t or len(words) < len(raw_words) or any(c.isdigit() for c in t)
+    # an emoji-only comment has no letters either, but nothing meta in it
+    return had_meta and not any(ch.isalpha() for w in words for ch in w)
 
 
 def comments_from_lines(lines: list[dict], frame_h: float, cfg: dict) -> tuple[bool, list[str]]:
@@ -166,6 +188,12 @@ def comments_from_lines(lines: list[dict], frame_h: float, cfg: dict) -> tuple[b
     bottom = input_y if input_y is not None else 0.97 * frame_h
 
     comments, current = [], []
+    # Layout rule: each comment block opens with whoever wrote it. Instagram puts the
+    # handle on its own header line ("maria.lpz 2d"), which is recognized and dropped.
+    # TikTok and some Instagram views open with a display name ("María López") or
+    # with the handle inline before the text; those cannot be recognized, so the
+    # first line of any block NOT opened by a handle header is dropped whole.
+    expect_name = True
 
     def flush():
         if current:
@@ -181,13 +209,20 @@ def comments_from_lines(lines: list[dict], frame_h: float, cfg: dict) -> tuple[b
     for ln in lines:
         if not (top < ln["y"] < bottom):
             continue
-        text = ln["text"].strip()
+        text = _LEADING_RE.sub("", ln["text"]).strip()
+        if not text:
+            continue
         if marker_kind(text, markers):
             flush()
+            expect_name = True
         elif is_handle_line(text, times):
             flush()  # a new commenter starts; the header itself is never kept
-        elif is_ui_line(text, ui):
+            expect_name = False
+        elif is_ui_line(text, ui) or is_meta_line(text, times):
             flush()  # "Reply" / "2d ago Reply" lines close a comment
+            expect_name = True
+        elif expect_name:
+            expect_name = False  # the writer's name (or handle + text inline): dropped
         else:
             current.append(text)
     flush()
@@ -252,7 +287,12 @@ def read_reel_comments(video_path: Path, spans: list[list[float]], cfg: dict) ->
             continue
         frames_read += 1
         try:
-            lines = group_lines(_ocr_detections(frame))
+            width = frame.shape[1]
+            # like counts sit in a column at the right edge; keep them out of the text
+            dets = [d for d in _ocr_detections(frame)
+                    if not (min(pt[0] for pt in d[0]) > 0.8 * width
+                            and re.fullmatch(r"[\d.,]+\s*[kmb]?", d[1].strip().lower()))]
+            lines = group_lines(dets)
             ok, found = comments_from_lines(lines, frame.shape[0], cfg)
         finally:
             del frame
@@ -273,11 +313,15 @@ def read_comments_session(session_id: int, platform: str = "instagram", force: b
 
     platform is accepted for symmetry with the other OCR features; the sheet
     markers in ui_zones.yaml cover Instagram and TikTok.
+
+    Raises when the video is gone or any reel failed, so the orchestrator reports
+    an error and the watcher keeps the video for a rerun.
     """
     from mirror.db.models import (
         get_connection, get_session_reels, get_session_comments, add_reel_comments,
     )
     from mirror.enrich.ui_zones import load_comment_sheet_config
+    from mirror.ingest.comment_sheet import covered_seconds
 
     cfg = load_comment_sheet_config()
     with get_connection(db_path) as conn:
@@ -290,7 +334,7 @@ def read_comments_session(session_id: int, platform: str = "instagram", force: b
         rows = get_session_comments(conn, session_id)
 
     stats = {"candidates": len(rows), "confirmed": 0, "comments": 0, "skipped": 0,
-             "failed": 0, "sheet_only": 0}
+             "failed": 0, "sheet_only": 0, "thumbnails_restored": 0}
     todo = [r for r in rows if r["sheet_spans"] and (force or r["confirmed"] is None)]
     stats["skipped"] = len(rows) - len(todo)
     if not todo:
@@ -305,7 +349,6 @@ def read_comments_session(session_id: int, platform: str = "instagram", force: b
     video_path = Path(source)
 
     console.print(f"  Comments: {len(todo)} reel(s) with the comment sheet open")
-    by_index = {r["reel_index"]: r for r in reels.values()}
     for crow in sorted(todo, key=lambda r: r["reel_index"]):
         reel = reels.get(crow["reel_id"])
         if reel is None:
@@ -317,39 +360,85 @@ def read_comments_session(session_id: int, platform: str = "instagram", force: b
             stats["failed"] += 1
             continue
 
+        own_seconds = covered_seconds(crow["sheet_spans"])  # never the attached seconds
         dwell = reel.get("duration_viewed_sec") or 0.0
         sheet_only = bool(result["confirmed"] and dwell > 0
-                          and (crow["sheet_seconds"] or 0) >= cfg["sheet_only_share"] * dwell)
+                          and own_seconds >= cfg["sheet_only_share"] * dwell)
         with get_connection(db_path) as conn:
             add_reel_comments(
                 conn, crow["reel_id"], confirmed=result["confirmed"],
                 sheet_only=sheet_only, frames_read=result["frames_read"],
-                comments=[] if sheet_only else result["comments"],
-                comments_seen=0 if sheet_only else len(result["comments"]),
-                sheet_seconds=crow["sheet_seconds"] if result["confirmed"] else 0.0,
+                comments=result["comments"], comments_seen=len(result["comments"]),
+                sheet_seconds=own_seconds if result["confirmed"] else 0.0,
             )
             if result["confirmed"] and (sheet_only or crow["thumb_in_sheet"]):
-                _drop_sheet_thumbnail(conn, reel)
-            if sheet_only:
-                # A scene cut inside the comments made this a separate "reel". The
-                # comments belong to the reel the sheet was opened from.
-                prev = by_index.get(reel["reel_index"] - 1)
-                if prev is not None:
-                    _attach_to_previous(conn, prev["id"], result["comments"],
-                                        crow["sheet_seconds"] or 0.0)
+                _drop_sheet_image(conn, reel)
+            elif not result["confirmed"] and crow["thumb_in_sheet"]:
+                # ingest held this reel's thumbnail back because every frame looked
+                # like a sheet; OCR says it is not one, so make it now
+                if _restore_thumbnail(conn, reel, video_path, data_dir):
+                    stats["thumbnails_restored"] += 1
         if result["confirmed"]:
             stats["confirmed"] += 1
             stats["comments"] += len(result["comments"])
         stats["sheet_only"] += int(sheet_only)
 
+    with get_connection(db_path) as conn:
+        _fold_sheet_only_reels(conn, session_id)
+
     console.print(f"  Comments: {stats['confirmed']} sheet(s) confirmed, "
                   f"{stats['comments']} comments read")
+    if stats["failed"]:
+        raise RuntimeError(f"comment OCR failed on {stats['failed']} reel(s); "
+                           f"rerun: mirror enrich comments --session {session_id}")
     return stats
 
 
-def _drop_sheet_thumbnail(conn, reel: dict):
-    """The thumbnail came from the comment list: delete the file and the image
-    embedding, so it never shows in the dashboard or joins a visual wave."""
+def _fold_sheet_only_reels(conn, session_id: int):
+    """Hand each sheet-only "reel" (a scene cut inside the comments) back to the reel
+    the sheet was opened from: the nearest earlier reel that is not sheet-only.
+
+    The host's attached_comments / attached_seconds are recomputed from scratch on
+    every run, so reruns never double-count. A sheet-only reel with no earlier host
+    (the recording started with the comments open) keeps its comments to itself.
+    """
+    from mirror.db.models import get_session_comments, get_session_reels, add_reel_comments
+
+    rows = {r["reel_id"]: r for r in get_session_comments(conn, session_id)}
+    host = None
+    attached: dict[int, list] = {}
+    for reel in get_session_reels(conn, session_id):
+        row = rows.get(reel["id"])
+        if row and row.get("sheet_only") and row.get("confirmed"):
+            if host is not None:
+                comments, secs = attached.get(host, ([], 0.0))
+                attached[host] = (merge_comments(comments, row["comments"]),
+                                  secs + (row.get("sheet_seconds") or 0.0))
+            continue
+        host = reel["id"]
+    for reel_id, row in rows.items():
+        if row.get("sheet_only"):
+            continue
+        comments, secs = attached.get(reel_id, ([], 0.0))
+        add_reel_comments(conn, reel_id, attached_comments=comments,
+                          attached_seconds=round(secs, 3))
+    for reel_id, (comments, secs) in attached.items():
+        if reel_id not in rows:  # the cut happened as the sheet opened: no spans of its own
+            add_reel_comments(conn, reel_id, sheet_spans=[], sheet_seconds=0.0, confirmed=True,
+                              attached_comments=comments, attached_seconds=round(secs, 3))
+
+
+def all_comments(row: dict | None) -> list[str]:
+    """A reel's comments: read on its own sheet plus any handed over by a sheet-only
+    scene that followed it. Sheet-only rows contribute nothing here."""
+    if not row or row.get("sheet_only") or not row.get("confirmed"):
+        return []
+    return merge_comments(row.get("comments") or [], row.get("attached_comments") or [])
+
+
+def _drop_sheet_image(conn, reel: dict):
+    """The reel's picture came from the comment list: delete the thumbnail file and
+    the image embedding, so it never shows in the dashboard or joins a visual wave."""
     path = reel.get("thumbnail_path")
     if path:
         try:
@@ -360,14 +449,33 @@ def _drop_sheet_thumbnail(conn, reel: dict):
                  (reel["id"],))
 
 
-def _attach_to_previous(conn, prev_reel_id: int, comments: list[str], sheet_seconds: float):
-    from mirror.db.models import get_reel_comments, add_reel_comments
+def _restore_thumbnail(conn, reel: dict, video_path: Path, data_dir: Path | None) -> bool:
+    """Make the thumbnail and image embedding ingest held back for a false candidate."""
+    from mirror.db.models import add_reel_comments
+    from mirror.enrich.ocr import _get_reel_scene
+    from mirror.ingest.video import save_thumbnail, classify_scene
 
-    existing = get_reel_comments(conn, prev_reel_id) or {}
-    merged = merge_comments(existing.get("comments") or [], comments)
-    add_reel_comments(conn, prev_reel_id, comments=merged, comments_seen=len(merged),
-                      confirmed=True,
-                      sheet_seconds=(existing.get("sheet_seconds") or 0.0) + sheet_seconds)
+    data_dir = Path(data_dir) if data_dir else Path(__file__).parent.parent.parent / "data"
+    session = dict(conn.execute("SELECT * FROM sessions WHERE id = ?",
+                                (reel["session_id"],)).fetchone())
+    scene = _get_reel_scene(reel, session, data_dir)
+    if not scene:
+        return False
+    from mirror.enrich.ocr import _extract_frame_at
+    frame = _extract_frame_at(video_path, (scene["start_sec"] + scene["end_sec"]) / 2.0)
+    if frame is None:
+        return False
+    try:
+        thumb = save_thumbnail(frame, data_dir / "frames" / f"session_{reel['session_id']}_restored"
+                               / f"reel_{reel['reel_index']:03d}_thumb.jpg")
+        emb = classify_scene(frame, generate_embedding=True)["embedding"]
+    finally:
+        del frame
+    import json
+    conn.execute("UPDATE reels SET thumbnail_path = ?, embedding = ? WHERE id = ?",
+                 (str(thumb), json.dumps(emb) if emb is not None else None, reel["id"]))
+    add_reel_comments(conn, reel["id"], thumb_in_sheet=False)
+    return True
 
 
 def read_comments_all_sessions(participant_id: str = None, force: bool = False,

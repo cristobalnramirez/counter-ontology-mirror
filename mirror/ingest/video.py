@@ -60,25 +60,35 @@ def detect_scenes(video_path: str, threshold: float = 30.0,
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     min_scene_frames = int(min_scene_duration * fps)
-    sheet_every = max(1, int(round(fps / sheet_cfg["sample_hz"]))) if sheet_cfg else 0
     if sheet_cfg:
         from mirror.ingest.comment_sheet import is_sheet_candidate
+    sheet_step = 1.0 / sheet_cfg["sample_hz"] if sheet_cfg else None
 
-    scenes = []
-    sheet_samples = []
+    # Times come from each frame's own timestamp. iPhone screen recordings have a
+    # variable frame rate (fewer frames when the screen is still), so frame_index / fps
+    # drifts from real time over a long recording; every later step seeks by time.
+    times: list[float] = []
+    cuts: list[int] = []           # frame index where a new scene starts
+    sheet_idx: list[tuple[int, bool]] = []
     prev_frame = None
     scene_start = 0
     frame_idx = 0
+    next_sheet_t = 0.0
 
     while True:
         ret, frame = cap.read()
         if not ret:
             break
+        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+        times.append(t)
 
         # Convert to grayscale for comparison
         full_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if sheet_every and frame_idx % sheet_every == 0:
-            sheet_samples.append((frame_idx / fps, is_sheet_candidate(full_gray, sheet_cfg)))
+        if sheet_cfg:
+            t_for_sheet = t if (frame_idx == 0 or t > times[-2]) else frame_idx / fps
+            if t_for_sheet + 1e-6 >= next_sheet_t:
+                sheet_idx.append((frame_idx, is_sheet_candidate(full_gray, sheet_cfg)))
+                next_sheet_t = t_for_sheet + sheet_step
         gray = cv2.resize(full_gray, (160, 90))  # Downsample for speed
 
         if prev_frame is not None:
@@ -86,49 +96,51 @@ def detect_scenes(video_path: str, threshold: float = 30.0,
             mean_diff = np.mean(diff)
 
             if mean_diff > threshold and (frame_idx - scene_start) > min_scene_frames:
-                scenes.append({
-                    "start_frame": scene_start,
-                    "end_frame": frame_idx - 1,
-                    "start_sec": scene_start / fps,
-                    "end_sec": (frame_idx - 1) / fps,
-                    "duration_sec": (frame_idx - 1 - scene_start) / fps,
-                })
+                cuts.append(frame_idx)
                 scene_start = frame_idx
 
         prev_frame = gray
         frame_idx += 1
 
-    # Last scene
-    if frame_idx > scene_start:
-        scenes.append({
-            "start_frame": scene_start,
-            "end_frame": frame_idx - 1,
-            "start_sec": scene_start / fps,
-            "end_sec": (frame_idx - 1) / fps,
-            "duration_sec": (frame_idx - 1 - scene_start) / fps,
-        })
-
     cap.release()
+
+    # Fall back to frame_index / fps when the container gives no usable timestamps
+    if len(times) > 1 and any(b <= a for a, b in zip(times, times[1:])):
+        times = [i / fps for i in range(len(times))]
+    if not times:
+        return [], [], fps
+
+    scenes = []
+    bounds = [0] + cuts + [len(times)]
+    for a, b in zip(bounds, bounds[1:]):
+        if b <= a:
+            continue
+        scenes.append({
+            "start_frame": a,
+            "end_frame": b - 1,
+            "start_sec": times[a],
+            "end_sec": times[b - 1],
+            "duration_sec": times[b - 1] - times[a],
+        })
+    sheet_samples = [(times[i], hit) for i, hit in sheet_idx]
     return scenes, sheet_samples, fps
 
 
 def extract_representative_frame(video_path: str, scene: dict,
                                  at_sec: float | None = None, fps: float | None = None) -> np.ndarray:
     """Extract a representative frame: the middle of the scene, or at_sec when given
-    (ingest passes a time that avoids an open comment sheet)."""
+    (ingest passes a time that avoids an open comment sheet). Seeks by time, like
+    every other frame read in the pipeline."""
+    if at_sec is None:
+        at_sec = (scene["start_sec"] + scene["end_sec"]) / 2.0
+    at_sec = min(max(at_sec, scene["start_sec"]), scene["end_sec"])
     cap = cv2.VideoCapture(str(video_path))
-    if at_sec is not None:
-        fps = fps or cap.get(cv2.CAP_PROP_FPS) or 30.0
-        target = int(round(at_sec * fps))
-        target = min(max(target, scene["start_frame"]), scene["end_frame"])
-    else:
-        target = (scene["start_frame"] + scene["end_frame"]) // 2
-    cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+    cap.set(cv2.CAP_PROP_POS_MSEC, at_sec * 1000.0)
     ret, frame = cap.read()
     cap.release()
 
     if not ret:
-        raise ValueError(f"Could not read frame {target} from {video_path}")
+        raise ValueError(f"Could not read the frame at {at_sec:.2f}s from {video_path}")
     return frame
 
 
@@ -285,15 +297,22 @@ def ingest_video(
                 frame = extract_representative_frame(str(video_path), scene,
                                                      at_sec=rep_sec, fps=fps)
 
+                # Every frame of this scene looked like the comment sheet: store no
+                # picture and no image embedding until OCR settles it (the comments
+                # enrichment restores both if it was not a sheet after all).
+                held = not rep_clear
+
                 # Classify with CLIP
-                classification = classify_scene(frame, generate_embedding=generate_embeddings)
+                classification = classify_scene(frame, generate_embedding=generate_embeddings and not held)
+                if held:
+                    classification["embedding"] = None
 
                 # Estimate engagement
                 engagement = estimate_engagement(scene, avg_duration)
 
                 # Save thumbnail
                 thumb_path = None
-                if save_thumbnails:
+                if save_thumbnails and not held:
                     thumb_dir = data_dir / "frames" / session_name
                     thumb_path = save_thumbnail(
                         frame, thumb_dir / f"reel_{i:03d}_thumb.jpg"

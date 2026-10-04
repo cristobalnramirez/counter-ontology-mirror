@@ -155,11 +155,24 @@ and read the comments when they are opened.
   spans in `reel_comments`. Thumbnails and on-screen OCR avoid those spans. The `comments`
   enrichment feature OCRs about one frame per second of sheet, keeps only frames where a
   sheet header or input box is visible, and stops after two misses on a false candidate.
-- **Comments are text only.** Header lines (handle + time + badges), interface lines, and
-  @mentions are removed; one-word comments are dropped because a bare handle looks the same;
-  emoji-only comments are kept. Frames are never written to disk. If a scene cut landed
-  inside the comments, that fake reel's comments move to the reel before it, and its
-  thumbnail (a picture of the comment list) is deleted along with its image embedding.
+- **Comments are text only.** Header lines (handle + time + badges), interface and
+  "2d ago Reply" lines, like counts in the right-hand column, and @mentions are removed.
+  Layout rule: a comment block opens with whoever wrote it, so when no handle header opened
+  the block (TikTok display names, inline "handle text" layouts) its first line is dropped
+  whole. One-word comments are dropped because a bare handle looks the same; emoji-only
+  comments are kept. Frames are never written to disk.
+- **No picture of the comment list is ever written.** When every frame of a scene looks like
+  the sheet, ingest stores no thumbnail and no image embedding. If OCR later shows it was
+  not a sheet, the comments step makes them; if it was, nothing is made. A scene cut inside
+  the comments hands that fake reel's comments to the nearest earlier real reel
+  (`attached_comments`, recomputed on every run so reruns never double-count).
+- **Order in Phase 2:** comments run before on-screen OCR, like counts, and ad detection,
+  so those three only steer around confirmed sheets (and unchecked candidates), not
+  candidates OCR already rejected.
+- **Timestamps are real frame times.** iPhone recordings have a variable frame rate, so
+  scene and sheet times now come from each frame's own timestamp instead of
+  frame_index / fps, matching how every later step seeks. This also corrects dwell on
+  long phone recordings.
 - **OCR reads English and Spanish** (`easyocr.Reader(["en", "es"])`, the Latin-script
   model), for on-screen text and comments alike.
 - **Failure handling in the watcher.** Comment reading needs the video, so its failure keeps

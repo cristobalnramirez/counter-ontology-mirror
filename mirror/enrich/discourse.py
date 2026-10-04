@@ -52,16 +52,29 @@ def _plain(text: str) -> str:
     return _SPACES.sub(" ", _PUNCT.sub(" ", (text or "").lower())).strip()
 
 
+def _drop_phrase(text: str, phrase: str) -> str:
+    return re.sub(rf"(?<!\S){re.escape(phrase)}(?!\S)", " ", text)
+
+
 def clean_transcript(text: str | None) -> str:
-    """The transcript, or "" when nothing is left once Whisper's stock
-    hallucinations are taken out (fewer than MIN_WORDS['spoken'] words)."""
+    """The transcript, or "" when it is only Whisper's stock filler.
+
+    Multi-word stock lines ("thanks for watching") are taken out wherever they
+    appear; short ones ("thank you", "you", "bye") only count as filler when the
+    whole transcript is made of them, so "I love you" survives.
+    """
     if not text:
         return ""
     text = text.replace("♪", " ").strip()
     rest = f" {_plain(text)} "
     for phrase in sorted(WHISPER_HALLUCINATIONS, key=len, reverse=True):
-        rest = rest.replace(f" {phrase} ", " ")
-    if len(rest.split()) < MIN_WORDS["spoken"]:
+        if len(phrase.split()) >= 3:
+            rest = _drop_phrase(rest, phrase)
+    short = sorted((p for p in WHISPER_HALLUCINATIONS if len(p.split()) < 3), key=len, reverse=True)
+    only_filler = rest
+    for phrase in short:
+        only_filler = _drop_phrase(only_filler, phrase)
+    if not only_filler.split() or len(rest.split()) < MIN_WORDS["spoken"]:
         return ""
     return _SPACES.sub(" ", text).strip()
 
@@ -92,9 +105,10 @@ def reel_discourse_texts(conn, reel_id: int) -> dict[str, list[str]]:
     dom = get_reel_dom(conn, reel_id)
     if dom:
         put("caption", dom.get("caption") or "")
-    com = get_reel_comments(conn, reel_id)
-    if com and com.get("confirmed") and com.get("comments"):
-        pieces = [_SPACES.sub(" ", scrub_handles(c) or "").strip() for c in com["comments"]]
+    from mirror.enrich.comments import all_comments
+    found = all_comments(get_reel_comments(conn, reel_id))
+    if found:
+        pieces = [_SPACES.sub(" ", scrub_handles(c) or "").strip() for c in found]
         pieces = [c for c in pieces if c]
         if sum(len(c.split()) for c in pieces) >= MIN_WORDS["comments"]:
             out["comments"] = pieces

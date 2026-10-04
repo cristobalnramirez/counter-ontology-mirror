@@ -310,8 +310,9 @@ def test_sheet_only_scene_folds_into_previous_reel(env, fake_sheet_ocr):
         fake = get_reel_comments(conn, ids[1])
         prev = get_reel_comments(conn, ids[0])
         reel = conn.execute("SELECT thumbnail_path, embedding FROM reels WHERE id = ?", (ids[1],)).fetchone()
-    assert fake["sheet_only"] == 1 and fake["comments"] == []
-    assert prev["confirmed"] == 1 and len(prev["comments"]) == 4
+    assert fake["sheet_only"] == 1 and cm.all_comments(fake) == []
+    assert prev["confirmed"] == 1 and len(cm.all_comments(prev)) == 4
+    assert prev["attached_seconds"] == 6.0
     assert reel["thumbnail_path"] is None and reel["embedding"] is None
     from pathlib import Path
     assert not Path(thumb).exists()                 # the comment-list image is gone
@@ -328,3 +329,135 @@ def test_comments_is_an_orchestrated_ocr_feature():
     from mirror import enrich
     assert "comments" in enrich.ALL_FEATURES
     assert enrich._FEATURE_DEPS["comments"][0] == "easyocr"
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+
+def _lines(texts, y0=300, step=20):
+    return [_line(t, y0 + i * step) for i, t in enumerate(texts)]
+
+
+def test_tiktok_display_names_never_kept():
+    lines = _lines(["123 comments", "María López", "esto es tan cierto jaja", "2d ago Reply",
+                    "Juan Perez 🇲🇽", "no manches que buen video", "3h Reply", "Add comment..."])
+    ok, comments = cm.comments_from_lines(lines, H, CFG)
+    assert ok and comments == ["esto es tan cierto jaja", "no manches que buen video"]
+
+
+def test_inline_handles_and_dashed_reply_links_never_kept():
+    lines = _lines(["Comments", "maria.lpz this is so true omg", "Reply", "— View 12 more replies",
+                    "joe_99 2d", "second comment here", "Add a comment..."])
+    ok, comments = cm.comments_from_lines(lines, H, CFG)
+    assert ok and comments == ["second comment here"]
+
+
+def test_right_rail_like_counts_are_not_text(env, fake_sheet_ocr, monkeypatch):
+    dets = _detections_from_lines(SHEET_LINES)
+    dets.append(([[330, 329], [350, 329], [350, 343], [330, 343]], "12", 0.9))  # beside a comment
+    monkeypatch.setattr(cm, "_ocr_detections", lambda f: dets)
+    result = cm.read_reel_comments(env["tmp"] / "x.mp4", [[2.0, 3.0]], CFG)
+    assert result["comments"][0] == "this is literally me every single day"
+
+
+def test_force_rerun_is_stable(env, fake_sheet_ocr):
+    # reel 0 opened the sheet; a cut inside the comments made reel 1 sheet-only
+    sid, ids = _session_with_sheets(env, {0: [[4.0, 6.0]], 1: [[0.0, 6.0]]})
+    for _ in range(3):
+        cm.read_comments_session(sid, force=True, db_path=env["db_path"])
+    with get_connection(env["db_path"]) as conn:
+        host = get_reel_comments(conn, ids[0])
+        fake = get_reel_comments(conn, ids[1])
+        thumb = conn.execute("SELECT thumbnail_path, embedding FROM reels WHERE id = ?",
+                             (ids[0],)).fetchone()
+    assert host["sheet_only"] == 0 and host["sheet_seconds"] == 2.0
+    assert host["attached_seconds"] == 6.0
+    assert len(cm.all_comments(host)) == 4 and fake["sheet_only"] == 1
+    assert thumb["thumbnail_path"] and thumb["embedding"]      # the real reel kept its picture
+
+
+def test_two_sheet_only_scenes_go_to_the_real_reel(env, fake_sheet_ocr):
+    sid, ids = _session_with_sheets(env, {1: [[0.0, 6.0]], 2: [[0.0, 6.0]]})
+    cm.read_comments_session(sid, db_path=env["db_path"])
+    with get_connection(env["db_path"]) as conn:
+        host = get_reel_comments(conn, ids[0])
+    assert host["attached_seconds"] == 12.0 and len(cm.all_comments(host)) == 4
+
+
+def test_failed_reel_raises_after_reading_the_rest(env, fake_sheet_ocr, monkeypatch):
+    sid, ids = _session_with_sheets(env, {0: [[2.0, 4.0]], 2: [[2.0, 4.0]]})
+    real = cm.read_reel_comments
+    calls = []
+
+    def flaky(video, spans, cfg):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("decoder hiccup")
+        return real(video, spans, cfg)
+    monkeypatch.setattr(cm, "read_reel_comments", flaky)
+    with pytest.raises(RuntimeError, match="failed on 1 reel"):
+        cm.read_comments_session(sid, db_path=env["db_path"])
+    with get_connection(env["db_path"]) as conn:
+        assert get_reel_comments(conn, ids[0])["confirmed"] is None   # retried next run
+        assert get_reel_comments(conn, ids[2])["confirmed"] == 1
+
+
+def test_held_thumbnail_restored_when_not_a_sheet(env, mock_clip, fake_sheet_ocr):
+    fake_sheet_ocr["lines"] = [_line("big meme caption on black", 450)]
+    video = env["tmp"] / "rec.mp4"
+    video.write_bytes(b"x")
+    with get_connection(env["db_path"]) as conn:
+        add_participant(conn, "me")
+        sid = add_session(conn, "me", "video", "2026-10-03T20:00:00", source_file=str(video))
+        rid = add_reel(conn, sid, reel_index=0, duration_viewed_sec=6.0)   # held: no picture
+        add_reel_comments(conn, rid, sheet_spans=[[0.0, 6.0]], sheet_seconds=6.0, thumb_in_sheet=True)
+    stats = cm.read_comments_session(sid, db_path=env["db_path"], data_dir=env["data_dir"])
+    assert stats["thumbnails_restored"] == 1
+    with get_connection(env["db_path"]) as conn:
+        reel = conn.execute("SELECT thumbnail_path, embedding FROM reels WHERE id = ?", (rid,)).fetchone()
+        row = get_reel_comments(conn, rid)
+    from pathlib import Path
+    assert reel["thumbnail_path"] and Path(reel["thumbnail_path"]).exists() and reel["embedding"]
+    assert row["confirmed"] == 0 and not row["thumb_in_sheet"]
+
+
+def test_ingest_holds_back_a_scene_that_is_all_sheet(env, mock_clip):
+    from mirror.ingest.video import ingest_video
+    video = env["tmp"] / "sheet.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 20, (W, H))
+    for _ in range(60):
+        writer.write(_with_sheet(_video_frame(5)))
+    writer.release()
+    result = ingest_video(str(video), participant_id="me", data_dir=env["data_dir"],
+                          db_path=env["db_path"])
+    with get_connection(env["db_path"]) as conn:
+        reel = get_session_reels(conn, result["session_id"])[0]
+        row = get_reel_comments(conn, reel["id"])
+    assert reel["thumbnail_path"] is None and reel["embedding"] is None
+    assert row["thumb_in_sheet"] == 1
+    assert not list((env["data_dir"] / "frames").rglob("*.jpg"))      # nothing written
+    js = json.loads(next((env["data_dir"] / "sessions").glob("*.json")).read_text())
+    assert js["reels"][0]["embedding"] is None
+
+
+def test_rejected_candidates_no_longer_steer_ocr():
+    assert cs.spans_to_avoid({"sheet_spans": [[1, 2]], "confirmed": 0}) == []
+    assert cs.spans_to_avoid({"sheet_spans": [[1, 2]], "confirmed": None}) == [[1, 2]]
+    assert cs.spans_to_avoid({"sheet_spans": [[1, 2]], "confirmed": 1}) == [[1, 2]]
+    assert cs.sheet_free(1.0, 0, 6, [[2, 4]]) == 1.0
+    assert not cs.in_spans(cs.sheet_free(3.0, 0, 6, [[2, 4]]), [[2, 4]])
+    assert cs.sheet_free(3.0, 2, 4, [[2, 4]]) is None
+
+
+def test_comments_run_before_ocr_in_phase_2(monkeypatch, env):
+    from mirror import enrich
+    order = []
+    monkeypatch.setattr(enrich, "_check_dep", lambda f: (True, ""))
+    monkeypatch.setattr(enrich, "_check_system_dep", lambda f: (True, ""))
+    monkeypatch.setattr(enrich, "_run_feature", lambda feat, *a, **k: order.append(feat) or "success")
+    import mirror.enrich.ocr as ocr
+    monkeypatch.setattr(ocr, "_load_ocr_reader", lambda: None)
+    enrich.enrich_session(1, features=["ocr", "comments", "engagement", "ads"], db_path=env["db_path"],
+                          data_dir=env["data_dir"])
+    assert order == ["comments", "ocr", "engagement", "ads"]
